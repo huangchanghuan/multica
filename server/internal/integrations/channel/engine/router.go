@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -41,6 +42,7 @@ type Router struct {
 	tasks     TaskEnqueuer
 	reader    SessionReader
 	lifecycle ChannelChatLifecycle
+	appURL    string
 
 	batcher *pendingBatcher
 
@@ -78,6 +80,8 @@ type RouterConfig struct {
 	MediaConcurrency int
 	Logger           *slog.Logger
 	Lifecycle        ChannelChatLifecycle
+	// AppURL is the web app's address, for links back to it.
+	AppURL string
 }
 
 // NewRouter builds a Router around the shared (platform-agnostic) services:
@@ -104,6 +108,7 @@ func NewRouter(issues IssueCreator, tasks TaskEnqueuer, reader SessionReader, cf
 		tasks:        tasks,
 		reader:       reader,
 		lifecycle:    cfg.Lifecycle,
+		appURL:       cfg.AppURL,
 		replyTimeout: cfg.ReplyTimeout,
 		mediaTimeout: cfg.MediaTimeout,
 		mediaCtx:     mediaCtx,
@@ -155,14 +160,24 @@ func (r *Router) EnableRunBatching(window time.Duration) {
 }
 
 // Drain cancels detached media processing, flushes debounced run triggers, and
-// joins media/reply goroutines until ctx ends. It returns whether everything
-// completed. Call on shutdown AFTER the Supervisor has stopped delivering
-// events; timed-out media retains its durable placeholder fallback.
+// joins media/reply goroutines, and the failure notices media resolvers sent
+// off on their own (MediaNoticeDrainer), until ctx ends. It returns whether
+// everything completed. Call on shutdown AFTER the Supervisor has stopped
+// delivering events; timed-out media retains its durable placeholder fallback.
 func (r *Router) Drain(ctx context.Context) bool {
 	r.mediaQueueMu.Lock()
 	r.stopping = true
 	r.mediaCancel()
 	r.mediaQueueMu.Unlock()
+
+	r.mu.RLock()
+	var noticeDrainers []MediaNoticeDrainer
+	for _, set := range r.sets {
+		if d, ok := set.Media.(MediaNoticeDrainer); ok {
+			noticeDrainers = append(noticeDrainers, d)
+		}
+	}
+	r.mu.RUnlock()
 
 	done := make(chan struct{})
 	go func() {
@@ -170,6 +185,11 @@ func (r *Router) Drain(ctx context.Context) bool {
 			r.batcher.FlushAll()
 		}
 		r.mediaWg.Wait()
+		// Only after mediaWg: every ResolveMedia has returned by then, so
+		// every notice it sent off has been started and none can start later.
+		for _, d := range noticeDrainers {
+			d.DrainMediaNotices()
+		}
 		r.replyWg.Wait()
 		close(done)
 	}()
@@ -205,7 +225,8 @@ func (r *Router) Handle(ctx context.Context, msg channel.InboundMessage) error {
 	// while every title test stays green. lark and telegram are today's only
 	// enriching adapters and both comply: lark maps the decoder's
 	// pre-enrichment CommandBody, telegram the cleaned instruction captured
-	// before enrichWithQuotedMessage.
+	// before enrichWithQuotedMessage (or the file's placeholder when it came
+	// without a caption).
 	if msg.CommandText == "" {
 		msg.CommandText = msg.Text
 	}
@@ -266,6 +287,9 @@ func (r *Router) Handle(ctx context.Context, msg channel.InboundMessage) error {
 		"event_id", msg.EventID,
 		"outcome", string(res.Outcome),
 		"drop_reason", string(res.DropReason),
+		"installation_id", util.UUIDToString(res.InstallationID),
+		"chat_session_id", util.UUIDToString(res.ChatSessionID),
+		"route_revision", res.ChannelRouteRevision,
 	)
 
 	// Typing indicator on ingest, detached so the reaction HTTP call never
@@ -371,6 +395,16 @@ func (r *Router) processClaimed(ctx context.Context, set ResolverSet, msg channe
 		}
 	}
 
+	// 4a. Instance access gate: enforce account suspension and deletion and
+	//     ACCESS_ALLOWED_EMAILS before invoke permission, /help, /issue,
+	//     session creation, media resolution, or task enqueue.
+	if err := auth.CheckAccountAccess(ctx, util.UUIDToString(identity.UserID), ""); err != nil {
+		if errors.Is(err, auth.ErrAccessNotAllowed) || errors.Is(err, auth.ErrAccountSuspended) || errors.Is(err, auth.ErrAccountDeleted) {
+			return r.drop(ctx, set, msg, inst.ID, DropReasonAccessNotAllowed), finalizeMark, nil
+		}
+		return Result{}, finalizeRelease, fmt.Errorf("check user access: %w", err)
+	}
+
 	// 4b. Invoke permission (MUL-3963): the same verdict the web chat applies
 	//     before it opens a session. It judges the SENDER, never the installer
 	//     who owns a group's route, and it runs before anything is stored — so
@@ -386,6 +420,17 @@ func (r *Router) processClaimed(ctx context.Context, set ResolverSet, msg channe
 		return Result{
 			Outcome:        OutcomeInvokeDenied,
 			DropReason:     DropReasonInvokeDenied,
+			InstallationID: inst.ID,
+			Sender:         msg.Source.SenderID,
+		}, finalizeMark, nil
+	}
+
+	// Help is answered before resolving a Chat so it cannot alter its route,
+	// history, or pending context boundary. A consumed /new or /clear body is
+	// literal agent input, even when it starts with /help.
+	if !startChat && !msg.ForceFresh && IsHelpCommand(msg.CommandText) {
+		return Result{
+			Outcome:        OutcomeHelp,
 			InstallationID: inst.ID,
 			Sender:         msg.Source.SenderID,
 		}, finalizeMark, nil
@@ -432,15 +477,21 @@ func (r *Router) processClaimed(ctx context.Context, set ResolverSet, msg channe
 			var beforeCommit func(context.Context, pgx.Tx, db.ChatSession) error
 			if persistStartedMessage && !msg.SkipAgentRun {
 				prepared, prepareErr := r.tasks.PrepareChatTaskEnqueue(ctx, inst.AgentID, identity.UserID)
-				if prepareErr != nil {
+				switch {
+				case errors.Is(prepareErr, service.ErrChatTaskAgentNoRuntime), errors.Is(prepareErr, service.ErrChatTaskAgentArchived):
+					// Not a failure: redelivering the message cannot help. Start the
+					// Chat without a task and let the debounced trigger below tell the
+					// sender, as for any other message to an unavailable agent.
+				case prepareErr != nil:
 					return Result{}, finalizeRelease, fmt.Errorf("prepare started chat task: %w", prepareErr)
-				}
-				beforeCommit = func(ctx context.Context, tx pgx.Tx, session db.ChatSession) error {
-					var enqueueErr error
-					startedTask, enqueueErr = r.tasks.EnqueuePreparedChannelChatTaskInTx(
-						ctx, tx, session, identity.UserID, false, 1, prepared,
-					)
-					return enqueueErr
+				default:
+					beforeCommit = func(ctx context.Context, tx pgx.Tx, session db.ChatSession) error {
+						var enqueueErr error
+						startedTask, enqueueErr = r.tasks.EnqueuePreparedChannelChatTaskInTx(
+							ctx, tx, session, identity.UserID, false, 1, prepared,
+						)
+						return enqueueErr
+					}
 				}
 			}
 			started, err = set.Session.StartSession(ctx, StartSessionParams{
@@ -482,6 +533,16 @@ func (r *Router) processClaimed(ctx context.Context, set ResolverSet, msg channe
 			if startedTask.ID.Valid {
 				r.tasks.FinalizeChatTaskEnqueue(ctx, startedTask)
 				startTaskCommitted = true
+				// This run skips the debounced trigger, which is where every
+				// other message learns that the runtime is offline. Detached:
+				// the notice must not hold up the ACK.
+				r.replyWg.Add(1)
+				go func(task db.AgentTaskQueue, sessionID, bindingID pgtype.UUID, routeRevision int64) {
+					defer r.replyWg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), r.replyTimeout)
+					defer cancel()
+					r.emitIfAgentWaiting(ctx, set, inst, msg, task, sessionID, bindingID, routeRevision)
+				}(startedTask, sessionID, started.BindingID, started.RouteRevision)
 			}
 			r.notifyChatStarted(inst, sessionCreator, msg.Source.ChannelType, started)
 			if !persistStartedMessage {
@@ -817,11 +878,19 @@ func (r *Router) enqueueMediaJob(set ResolverSet, inst ResolvedInstallation, ide
 
 const mediaFinalizeTimeout = 5 * time.Second
 
+// mediaAbandonNoticeTimeout bounds a resolver's NotifyMediaAbandoned. It runs
+// beside database finalization rather than inside mediaFinalizeTimeout, so it
+// is sized for a chat write rather than for a query: a profile lookup, a wait
+// for the chat's turn behind an answer already streaming, and one server
+// acknowledgement.
+const mediaAbandonNoticeTimeout = 15 * time.Second
+
 func (r *Router) resolveAndBindMedia(set ResolverSet, inst ResolvedInstallation, identity ResolvedIdentity, chatMessageID pgtype.UUID, msg channel.InboundMessage, sessionID pgtype.UUID, issue db.Issue, issueDescriptionBase pgtype.Text, issueCommandText string, issueTaskID pgtype.UUID, resolveRemote bool, deadline time.Time) {
 	ctx, cancel := context.WithDeadline(r.mediaCtx, deadline)
 	defer cancel()
 
 	resolved := msg
+	started := false
 	if !resolveRemote {
 		resolved.MediaRefs = nil
 	} else if ctx.Err() == nil {
@@ -829,6 +898,7 @@ func (r *Router) resolveAndBindMedia(set ResolverSet, inst ResolvedInstallation,
 		// shutdown): resolving on a dead context would only churn through
 		// intent writes that immediately fail.
 		resolved = set.Media.ResolveMedia(ctx, inst, identity, sessionID, chatMessageID, msg)
+		started = true
 	}
 	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), mediaFinalizeTimeout)
 	defer finalizeCancel()
@@ -837,12 +907,23 @@ func (r *Router) resolveAndBindMedia(set ResolverSet, inst ResolvedInstallation,
 		// will not gain an attachment row. Nothing is deleted here — their
 		// intent-ledger rows were written before the uploads, and the
 		// reconciler reclaims unreferenced objects after the settle delay.
+		dropped := resolved.MediaRefs
 		resolved.MediaRefs = nil
 		r.logger.Warn("channel router: media resolution incomplete; using placeholder",
 			"channel_type", string(msg.Source.ChannelType),
 			"event_id", msg.EventID,
 			"message_id", msg.MessageID,
 			"error", err)
+		// The log above is the only record of this, and the person who sent
+		// the attachment cannot read it. The resolver was cut off or never
+		// started, and cannot see the refs dropped just above, so the notice
+		// it owns does not cover them either.
+		//
+		// A resolver that does not implement the interface is left untouched:
+		// the assertion misses and nothing else on this path changes.
+		if notifier, ok := set.Media.(MediaAbandonNotifier); ok {
+			r.notifyMediaAbandoned(notifier, inst, msg, MediaAbandonment{Cause: err, Started: started, Dropped: dropped})
+		}
 	}
 	bindRes, bindErr := set.Session.BindMedia(finalizeCtx, BindMediaParams{
 		MessageID:            chatMessageID,
@@ -854,6 +935,7 @@ func (r *Router) resolveAndBindMedia(set ResolverSet, inst ResolvedInstallation,
 		IssueCommandText:     issueCommandText,
 		Body:                 resolved.Text,
 		MediaRefs:            resolved.MediaRefs,
+		PersistBody:          resolveRemote && resolved.Text != msg.Text,
 	})
 	if bindErr == nil && bindRes.InitialTitle != "" && r.lifecycle != nil {
 		creatorID := identity.UserID
@@ -894,6 +976,32 @@ func (r *Router) resolveAndBindMedia(set ResolverSet, inst ResolvedInstallation,
 			"message_id", msg.MessageID,
 			"err", err)
 	}
+}
+
+// notifyMediaAbandoned hands the abandonment to the resolver without making
+// finalization wait for it. The notice is a chat write: it can wait on a
+// profile lookup, on the chat's turn behind an answer already streaming, and
+// on the server's acknowledgement, and none of that may spend the budget that
+// binds the message, clears its pending-media marker and promotes its task.
+//
+// It starts before finalization rather than after, because nothing in the
+// notice depends on how finalization goes. The refs are already dropped, so
+// the message is bound with the placeholder either way and the agent reads
+// "[Image]" with no file behind it: "the attachment did not arrive" is true
+// whatever the bind returns. Starting first gives the notice its best chance
+// of reaching the chat ahead of the agent's answer, which cannot begin until
+// the promotion below.
+//
+// It is counted in mediaWg, so Drain waits for it like any other media work;
+// its own deadline is what keeps that wait bounded.
+func (r *Router) notifyMediaAbandoned(n MediaAbandonNotifier, inst ResolvedInstallation, msg channel.InboundMessage, a MediaAbandonment) {
+	r.mediaWg.Add(1)
+	go func() {
+		defer r.mediaWg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), mediaAbandonNoticeTimeout)
+		defer cancel()
+		n.NotifyMediaAbandoned(ctx, inst, msg, a)
+	}()
 }
 
 func (r *Router) finishMediaQueue(key string, done chan struct{}) {
@@ -952,7 +1060,7 @@ func (r *Router) scheduleRunMode(
 	if r.batcher == nil {
 		r.flushChatRun(
 			set, inst, msg, sessionID, initiatorUserID, bindingID,
-			routeRevision, fresh, contextRevision, throughMessageID,
+			routeRevision, fresh, contextRevision, !replace, throughMessageID,
 		)
 		return
 	}
@@ -963,7 +1071,7 @@ func (r *Router) scheduleRunMode(
 		// batch key; the pre-boundary flush remains armed independently.
 		r.flushChatRun(
 			set, inst, msg, sessionID, initiatorUserID, bindingID,
-			routeRevision, fresh, contextRevision, throughMessageID,
+			routeRevision, fresh, contextRevision, !replace, throughMessageID,
 		)
 	}
 	if replace {
@@ -988,6 +1096,7 @@ func (r *Router) flushChatRun(
 	routeRevision int64,
 	forceFresh bool,
 	contextRevision int64,
+	recovered bool,
 	throughMessageID pgtype.UUID,
 ) {
 	ctx, cancel := context.WithTimeout(context.Background(), chatRunFlushTimeout)
@@ -1000,9 +1109,10 @@ func (r *Router) flushChatRun(
 		r.clearTyping(ctx, set, sessionID, TypingSettlement{WorkspaceID: inst.WorkspaceID, InstallationID: inst.ID, ThroughMessageID: throughMessageID, ContextRevision: contextRevision})
 		return
 	}
-	if _, err := r.tasks.EnqueueChannelChatTask(
+	task, err := r.tasks.EnqueueChannelChatTask(
 		ctx, session, initiatorUserID, forceFresh, contextRevision, bindingID, routeRevision,
-	); err != nil {
+	)
+	if err != nil {
 		// No task was enqueued, so no task lifecycle event will ever publish and
 		// the platform's bus-driven typing clear can never fire. Clear the
 		// indicator here (before any notice) so the "processing" reaction does
@@ -1017,6 +1127,38 @@ func (r *Router) flushChatRun(
 			r.logger.Error("channel router: flush enqueue chat task failed",
 				"chat_session_id", uuidString(sessionID), "err", err.Error())
 		}
+		return
+	}
+	// A recovered run belongs to earlier messages; msg is only the one that
+	// re-armed it, and its own run already sends the notice.
+	if !recovered {
+		r.emitIfAgentWaiting(ctx, set, inst, msg, task, sessionID, bindingID, routeRevision)
+	}
+}
+
+// emitIfAgentWaiting tells the sender when the run just queued cannot start
+// because it needs their two-step verification or because the agent's runtime is
+// offline. The run is safe either way, so a failed lookup only costs the notice.
+func (r *Router) emitIfAgentWaiting(ctx context.Context, set ResolverSet, inst ResolvedInstallation, msg channel.InboundMessage, task db.AgentTaskQueue, sessionID, bindingID pgtype.UUID, routeRevision int64) {
+	held, err := r.tasks.TaskAwaitsVerification(ctx, task.ID)
+	if err != nil {
+		r.logger.Warn("channel router: verification lookup for a queued chat task failed",
+			"chat_session_id", uuidString(sessionID), "task_id", uuidString(task.ID), "err", err.Error())
+	}
+	if held {
+		// Nothing is being worked on until they verify.
+		r.clearTyping(ctx, set, sessionID, TypingSettlement{WorkspaceID: inst.WorkspaceID, InstallationID: inst.ID})
+		r.emitFlushReply(ctx, set, inst, msg, sessionID, bindingID, routeRevision, OutcomeNeedsVerification)
+		return
+	}
+	waiting, err := r.tasks.TaskAwaitsRuntime(ctx, task)
+	if err != nil {
+		r.logger.Warn("channel router: runtime lookup for a queued chat task failed",
+			"chat_session_id", uuidString(sessionID), "task_id", uuidString(task.ID), "err", err.Error())
+		return
+	}
+	if waiting {
+		r.emitFlushReply(ctx, set, inst, msg, sessionID, bindingID, routeRevision, OutcomeAgentWaiting)
 	}
 }
 
@@ -1029,19 +1171,24 @@ func (r *Router) clearTyping(ctx context.Context, set ResolverSet, sessionID pgt
 	}
 }
 
-// emitFlushReply delivers an offline/archived notice for a flushed run.
+// emitFlushReply delivers a status notice for a flushed run.
 func (r *Router) emitFlushReply(ctx context.Context, set ResolverSet, inst ResolvedInstallation, msg channel.InboundMessage, sessionID, bindingID pgtype.UUID, routeRevision int64, outcome Outcome) {
 	if set.Replier == nil {
 		return
 	}
-	set.Replier.Reply(ctx, inst, msg, Result{
+	res := Result{
 		Outcome:              outcome,
 		InstallationID:       inst.ID,
 		ChatSessionID:        sessionID,
 		ChannelBindingID:     bindingID,
 		ChannelRouteRevision: routeRevision,
 		Sender:               msg.Source.SenderID,
-	})
+	}
+	if outcome == OutcomeNeedsVerification {
+		_, slug := r.issueWorkspaceIdentity(ctx, inst.WorkspaceID)
+		res.VerifyURL = channel.ChatWebLink(r.appURL, slug, uuidString(sessionID))
+	}
+	set.Replier.Reply(ctx, inst, msg, res)
 }
 
 // scheduleReply detaches the OutboundReplier from the ACK critical path. The
@@ -1093,6 +1240,7 @@ func (r *Router) drop(ctx context.Context, set ResolverSet, msg channel.InboundM
 }
 
 func (r *Router) createIssue(ctx context.Context, inst ResolvedInstallation, originType string, creatorUserID, sessionID pgtype.UUID, cmd IssueCommand, issuePrefix string, assignedRunFireAt time.Time) (service.IssueCreateResult, error) {
+	cmd.Title = strings.TrimSpace(util.SanitizeTextForPostgres(cmd.Title))
 	if cmd.Title == "" {
 		return service.IssueCreateResult{}, ErrEmptyIssueTitle
 	}

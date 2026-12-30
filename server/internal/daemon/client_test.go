@@ -58,6 +58,10 @@ func TestClient_IdentityHeaders_PostJSON(t *testing.T) {
 			// Without it the server never hands this daemon the wakeups that
 			// waited for its run; they start runs of their own instead.
 			protocol.DaemonCapabilityJoinedWakeupsV1,
+			// Without it the server keeps adding the lines that override the
+			// built-in in_progress / in_review rules to [Project workflow],
+			// rules this daemon's brief no longer states (MUL-8145).
+			protocol.DaemonCapabilityWorkflowStatusRulesV1,
 		} {
 			if !capabilities[want] {
 				t.Errorf("X-Client-Capabilities missing %q: %v", want, capabilities)
@@ -154,8 +158,8 @@ func TestStartTaskCapabilityNegotiationMixedVersions(t *testing.T) {
 				if (err != nil) != tc.wantError {
 					t.Errorf("StartTask: %v", err)
 				}
-				if got != tc.negotiated {
-					t.Errorf("negotiated = %v, want %v", got, tc.negotiated)
+				if got.SupplementNegotiated != tc.negotiated {
+					t.Errorf("negotiated = %v, want %v", got.SupplementNegotiated, tc.negotiated)
 				}
 				wantCalls := 1
 				if tc.retry && task.StartClaimSupported {
@@ -361,7 +365,7 @@ func TestIsTransientError(t *testing.T) {
 	}
 }
 
-func TestIsIssueGCBatchUnsupported(t *testing.T) {
+func TestIsGCBatchUnsupported(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -386,8 +390,8 @@ func TestIsIssueGCBatchUnsupported(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isIssueGCBatchUnsupported(tt.err); got != tt.want {
-				t.Fatalf("isIssueGCBatchUnsupported() = %v, want %v", got, tt.want)
+			if got := isGCBatchUnsupported(tt.err); got != tt.want {
+				t.Fatalf("isGCBatchUnsupported() = %v, want %v", got, tt.want)
 			}
 		})
 	}

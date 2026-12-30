@@ -32,7 +32,10 @@ vi.mock("@multica/core/auth", () => ({
   }),
 }));
 
-import { DesktopNavigationProvider, routeContentLinkPath } from "./navigation";
+import {
+  DesktopNavigationProvider,
+  routeContentLinkPath,
+} from "./navigation";
 import { currentPath, useNavigation } from "@multica/views/navigation";
 import { useTabStore, getActiveTab } from "@/stores/tab-store";
 
@@ -111,6 +114,29 @@ describe("openInNewTab", () => {
     const group = acmeGroup();
     const agents = group.tabs.find((t) => t.url === "/acme/agents")!;
     expect(group.activeTabId).toBe(agents.id);
+  });
+
+  it("creates and activates a duplicate tab when opts.allowDuplicate is true, while keeping default dedupe", () => {
+    const getAdapter = renderProvider();
+    getAdapter().push("/acme/docs/doc-1");
+    const firstTabId = acmeGroup().activeTabId;
+
+    // Default openInNewTab keeps deduplication for regular navigation.
+    getAdapter().openInNewTab!("/acme/docs/doc-1", "Runbook", { activate: true });
+    expect(acmeGroup().tabs).toHaveLength(1);
+    expect(acmeGroup().activeTabId).toBe(firstTabId);
+
+    // Explicit doc menu "Open in new tab" creates and activates a fresh tab.
+    getAdapter().openInNewTab!("/acme/docs/doc-1", "Runbook", {
+      activate: true,
+      allowDuplicate: true,
+    });
+    const group = acmeGroup();
+    expect(group.tabs).toHaveLength(2);
+    expect(group.activeTabId).not.toBe(firstTabId);
+    expect(group.tabs.find((t) => t.id === group.activeTabId)?.url).toBe(
+      "/acme/docs/doc-1",
+    );
   });
 
   it("delegates to switchWorkspace for a cross-workspace path", () => {
@@ -398,5 +424,58 @@ describe("existing reserved workspace navigation", () => {
     act(() => adapter().push("/invite/issues/MUL-123"));
     expect(overlay.open).not.toHaveBeenCalled();
     expect(getActiveTab(useTabStore.getState())?.url).toBe("/invite/issues/MUL-123");
+  });
+});
+
+describe("workspaces shown in another window", () => {
+  function withOtherWindow(slug: string) {
+    const focusWorkspaceWindow = vi.fn(
+      (target: string, _path?: string) => target === slug,
+    );
+    Object.defineProperty(window, "desktopAPI", {
+      configurable: true,
+      value: {
+        runtimeConfig: { ok: true, config: { appUrl: "https://app.example" } },
+        windowContext: { kind: "main" },
+        focusWorkspaceWindow,
+      },
+    });
+    return focusWorkspaceWindow;
+  }
+
+  it.each(["push", "replace", "openInNewTab", "content"])(
+    "hands %s to the window that shows the workspace",
+    (action) => {
+      const focusWorkspaceWindow = withOtherWindow("butter");
+      const adapter = renderProvider();
+      act(() => {
+        if (action === "content") routeContentLinkPath("/butter/issues/BUT-1");
+        else if (action === "openInNewTab") adapter().openInNewTab!("/butter/issues/BUT-1");
+        else if (action === "replace") adapter().replace("/butter/issues/BUT-1");
+        else adapter().push("/butter/issues/BUT-1");
+      });
+
+      expect(focusWorkspaceWindow).toHaveBeenCalledWith("butter", "/butter/issues/BUT-1");
+      expect(useTabStore.getState().activeWorkspaceSlug).toBe("acme");
+      expect(useTabStore.getState().byWorkspace.butter).toBeUndefined();
+    },
+  );
+
+  it("focuses that window without a path for a workspace switcher click", () => {
+    const focusWorkspaceWindow = withOtherWindow("butter");
+    const adapter = renderProvider();
+    act(() => adapter().push("/butter/issues"));
+
+    expect(focusWorkspaceWindow).toHaveBeenCalledWith("butter", undefined);
+    expect(useTabStore.getState().activeWorkspaceSlug).toBe("acme");
+  });
+
+  it("switches in place when no other window shows the workspace", () => {
+    const focusWorkspaceWindow = withOtherWindow("butter");
+    const adapter = renderProvider();
+    act(() => adapter().push("/zebra/issues"));
+
+    expect(focusWorkspaceWindow).toHaveBeenCalledWith("zebra", undefined);
+    expect(useTabStore.getState().activeWorkspaceSlug).toBe("zebra");
   });
 });

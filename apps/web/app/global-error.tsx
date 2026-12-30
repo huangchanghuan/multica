@@ -1,6 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import {
+  isChunkLoadError,
+  reloadOnceForStaleChunk,
+} from "@multica/ui/components/common/error-boundary";
 import { captureException } from "@multica/core/analytics";
 import type { SupportedLocale } from "@multica/core/i18n";
 import { resolveEmergencyLocale } from "./emergency-locale";
@@ -16,7 +20,6 @@ import { HTML_LANG } from "@/lib/html-lang";
  */
 export default function GlobalError({
   error,
-  reset,
 }: {
   error: Error & { digest?: string };
   reset: () => void;
@@ -27,6 +30,9 @@ export default function GlobalError({
   useEffect(() => {
     captureException(error, { source: "global-error", digest: error.digest });
     setLocale(resolveEmergencyLocale());
+    if (isChunkLoadError(error)) {
+      reloadOnceForStaleChunk(error);
+    }
   }, [error]);
 
   return (
@@ -45,12 +51,10 @@ export default function GlobalError({
       >
         <div style={{ maxWidth: 420, textAlign: "center" }}>
           <h1 style={{ fontSize: 18, fontWeight: 600 }}>{copy.title}</h1>
-          <p style={{ marginTop: 8, color: "#666" }}>
-            {copy.description}
-          </p>
+          <p style={{ marginTop: 8, color: "#666" }}>{copy.description}</p>
           <button
             type="button"
-            onClick={reset}
+            onClick={() => window.location.reload()}
             // This boundary replaces the root layout, so neither design
             // tokens nor utility classes are available here. Keep this 6px
             // fallback aligned with the resolved product `radius-md`.
@@ -84,9 +88,15 @@ const EMERGENCY_COPY = {
     description: "页面发生意外错误，请尝试重新加载。",
     reload: "重新加载",
   },
+  "zh-Hant": {
+    title: "發生了問題",
+    description: "頁面發生意外錯誤，請嘗試重新載入。",
+    reload: "重新載入",
+  },
   ja: {
     title: "問題が発生しました",
-    description: "ページで予期しないエラーが発生しました。再読み込みしてください。",
+    description:
+      "ページで予期しないエラーが発生しました。再読み込みしてください。",
     reload: "再読み込み",
   },
   ko: {
@@ -96,7 +106,25 @@ const EMERGENCY_COPY = {
   },
   fr: {
     title: "Une erreur s'est produite",
-    description: "La page a rencontré une erreur inattendue. Essayez de la recharger.",
+    description:
+      "La page a rencontré une erreur inattendue. Essayez de la recharger.",
     reload: "Recharger",
+  },
+  es: {
+    title: "Algo ha ido mal",
+    description:
+      "La página ha tenido un error inesperado. Prueba a recargarla.",
+    reload: "Recargar",
+  },
+  ru: {
+    title: "Что-то пошло не так",
+    description: "На странице произошла непредвиденная ошибка. Попробуйте перезагрузить.",
+    reload: "Перезагрузить",
+  },
+  "pt-BR": {
+    title: "Algo deu errado",
+    description:
+      "A página encontrou um erro inesperado. Tente recarregar.",
+    reload: "Recarregar",
   },
 } as const;

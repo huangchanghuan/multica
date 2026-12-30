@@ -4,7 +4,6 @@ import { useId, useState } from "react";
 import { toast } from "sonner";
 import type { AgentTask, IssueWakeup } from "@multica/core/types";
 import { Switch } from "@multica/ui/components/ui/switch";
-import { Input } from "@multica/ui/components/ui/input";
 import {
   Dialog,
   DialogContent,
@@ -12,8 +11,10 @@ import {
   DialogTitle,
 } from "@multica/ui/components/ui/dialog";
 import { Button } from "@multica/ui/components/ui/button";
+import { cn } from "@multica/ui/lib/utils";
 import { useT } from "../../i18n";
 import { isActiveWakeupRun, useWakeupText } from "./wakeup-presentation";
+import { WakeupCustomTimeInput } from "./wakeup-custom-time-input";
 
 export function WakeupControl({
   wakeup,
@@ -22,11 +23,14 @@ export function WakeupControl({
   closed,
   onDisable,
   onEnable,
+  size = "default",
 }: {
   wakeup: Omit<IssueWakeup, "instruction">;
   task?: AgentTask;
   pending: boolean;
   closed: boolean;
+  /** `xs` fits a 36px list row. */
+  size?: "xs" | "sm" | "default";
   onDisable: () => void;
   onEnable: (input?: { at?: string; rearm?: boolean }) => Promise<void>;
 }) {
@@ -49,9 +53,19 @@ export function WakeupControl({
   const needsRearm = !wakeup.enabled && (consumed || expired);
   const canEnable = !closed && (!activeRun || wakeup.mode === "continuous");
   return (
-    <div className="flex min-h-11 shrink-0 items-center px-2">
+    <div
+      className={cn(
+        "flex shrink-0 items-center",
+        size === "xs"
+          ? "[&>button]:h-6 [&>button]:px-2 [&>button]:text-caption [&>button]:font-normal"
+          : size === "sm"
+            ? "min-h-10 px-2 [&>button]:text-caption [&>button]:font-normal"
+            : "min-h-11 px-2",
+      )}
+    >
       {wakeup.enabled || (!needsRearm && !canDisable) ? (
         <Switch
+          size={size === "default" ? "default" : "sm"}
           checked={wakeup.enabled}
           disabled={pending || (!wakeup.enabled && !canEnable)}
           aria-label={t(($) => $.wakeups.toggle, {
@@ -172,16 +186,17 @@ function RescheduleWakeup({
               timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             })}
           </label>
-          <Input
+          <WakeupCustomTimeInput
             id={id}
-            type="datetime-local"
-            required
             value={value}
             disabled={pending}
-            aria-invalid={!!error}
-            aria-describedby={error ? `${id}-error` : undefined}
-            onChange={(event) => {
-              setValue(event.target.value);
+            ariaLabel={t(($) => $.wakeups.local_time, {
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            })}
+            ariaInvalid={!!error}
+            ariaDescribedBy={error ? `${id}-error` : undefined}
+            onChange={(next) => {
+              setValue(next);
               setError("");
             }}
           />

@@ -143,6 +143,13 @@ func hermesInsideMcpAdd(args []string, index int) bool {
 // cannot reason about a profile selection without it.
 const hermesACPSubcommand = "acp"
 
+// hermesVersionProbeArgs is the version probe Command.ForVersionProbe selects
+// for Hermes: the ACP entry point's own `--version`, which reads the installed
+// version locally, instead of the root `--version`, which also checks GitHub
+// for updates. Supported since Hermes v0.14.0; older builds reject it with an
+// argparse usage error and detectCLIVersion falls back to `--version`.
+var hermesVersionProbeArgs = []string{hermesACPSubcommand, "--version"}
+
 // hermesACPSubcommandFlags are the options Hermes' `acp` subparser declares
 // (hermes_cli/subcommands/acp.py, plus argparse's own -h/--help), all
 // value-less. Argparse accepts them only after the subcommand, so they keep
@@ -567,6 +574,7 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 
 	promptDone := make(chan hermesPromptResult, 1)
 	activity := make(chan struct{}, 1)
+	supplements := newHermesSupplementSession()
 
 	c := &hermesClient{
 		cfg:                        b.cfg,
@@ -577,6 +585,8 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		acceptNotification: func(string) bool {
 			return streamingCurrentTurn.Load()
 		},
+		acceptUpdate:   supplements.acceptUpdate,
+		onNotification: supplements.observeNotification,
 		onActivity: func() {
 			select {
 			case activity <- struct{}{}:
@@ -600,7 +610,9 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			default:
 			}
 		},
+		onUsage: opts.OnUsage,
 	}
+	supplements.client = c
 
 	// Start reading stdout in background.
 	readerDone := make(chan struct{})
@@ -628,7 +640,7 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		waitOnce.Do(func() {
 			go func() {
 				defer close(waitDone)
-				_ = cmd.Wait()
+				_ = waitOwnedProcessLeader(cmd)
 			}()
 		})
 		<-waitDone
@@ -703,7 +715,8 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// agentCapabilities.mcpCapabilities; sending an http/sse entry to
 		// a runtime that says it only supports stdio reliably rejects the
 		// whole session/new request.
-		mcpServers = filterACPMcpServersByCapability(mcpServers, extractACPMcpCapabilities(initResult), "hermes", b.cfg)
+		var mcpDropNotice string
+		mcpServers, mcpDropNotice = filterACPMcpServersForTurn(mcpServers, extractACPMcpCapabilities(initResult), "hermes", b.cfg)
 
 		// 2. Create or resume a session.
 		cwd := opts.Cwd
@@ -772,6 +785,14 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 
 		c.sessionID = sessionID
+		// Fix the usage key for the whole run here, once the handshake has
+		// settled on the model the session actually runs on: the mid-run
+		// snapshots below and the terminal usage map must land on the same
+		// (provider, model) row, or the server's per-model upsert would count
+		// the run twice.
+		c.usageMu.Lock()
+		c.usageModel = effectiveModel
+		c.usageMu.Unlock()
 		b.cfg.Logger.Info("hermes session created", "session_id", sessionID)
 		// 3. If the caller picked a model (via agent.model from the
 		// UI dropdown), ask hermes to switch the session to it
@@ -891,13 +912,21 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		// here and the prompt response is still covered: this send happens first.
 		trySend(msgCh, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 
+		turnPrompt, _ := opts.promptForSession(prompt, resumeLanded)
 		streamingCurrentTurn.Store(true)
-		_, err = c.request(runCtx, "session/prompt", map[string]any{
+		// Steering opens only once the prompt is on the wire and closes as soon
+		// as it answers; see hermesSupplementSession.
+		_, err = c.requestAndNotifySent(runCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]any{
-				{"type": "text", "text": hermesTurnText(prompt, opts.ResumeExpected, resumeLanded, opts.ResumeContinuityNotice)},
+				{"type": "text", "text": opts.turnText(turnPrompt+mcpDropNotice, resumeLanded)},
 			},
+		}, func() {
+			if opts.EnableTaskSupplement {
+				supplements.open(sessionID)
+			}
 		})
+		supplements.stop()
 		if err != nil {
 			// If the request itself failed (not just context cancelled),
 			// check if the context was cancelled/timed out.
@@ -1037,6 +1066,10 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 			sessionID = ""
 			resumeRejected = true
 		}
+		// session/prompt also answers successfully for a refused or capped turn;
+		// fail it here unless a more specific check above already explained it.
+		finalStatus, finalError = failACPRunOnStopReason("hermes", finalStatus, finalError, promptStopReason)
+
 		// A poisoned session history (400 "assistant must not be empty") is
 		// unresumable: every resume replays the identical body and reproduces
 		// the same 400. Signal the daemon to drop the old session so it can
@@ -1072,7 +1105,12 @@ func (b *hermesBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 	}()
 
-	return &Session{Messages: msgCh, Result: resCh}, nil
+	session := &Session{Messages: msgCh, Result: resCh}
+	if opts.EnableTaskSupplement {
+		session.Supplement = supplements.send
+		session.SupplementReady = supplements.ready
+	}
+	return session, nil
 }
 
 // waitForHermesNotificationQuiescence gives the stdout reader a bounded chance
@@ -1167,14 +1205,21 @@ type hermesClient struct {
 	sessionID    string
 	onMessage    func(Message)
 	onPromptDone func(hermesPromptResult)
+	// onUsage mirrors the run's cumulative usage to the daemon while the turn is
+	// live (agent.ExecOptions.OnUsage). Nil means the caller does not meter live.
+	onUsage func(map[string]TokenUsage)
+	// usageModel is the model id the terminal usage map is keyed by, captured
+	// once the session handshake settles so a mid-run snapshot lands on the same
+	// (provider, model) row the terminal report writes instead of a second one.
+	usageModel string
 	// selectPermission lets an ACP dialect narrow the generic headless
 	// permission policy. Reasonix uses this to reject user questions and
 	// fresh-human approvals that also happen to carry allow_once options.
 	// Nil preserves the shared ACP policy for existing backends.
 	selectPermission func(json.RawMessage) (optionID string, grant bool, ok bool)
-	// onNotification observes vendor notifications that are not session/update.
-	// Existing backends leave it nil; the callback must do its own method and
-	// lifecycle filtering.
+	// onNotification observes every notification before the session/update
+	// gates below, so it also sees updates those gates drop. The callback must
+	// do its own method and lifecycle filtering.
 	onNotification func(method string, params json.RawMessage)
 	// onActivity observes accepted ACP session updates. Hermes and Grok use it
 	// to retain a short post-response drain window; other ACP backends leave it
@@ -1204,6 +1249,31 @@ type hermesClient struct {
 	// so for it the start frame is genuinely incomplete.
 	toolStartCarriesFinalInput bool
 
+	// toolInputArrivesInProgress marks a dialect (OpenCode) whose tool_call
+	// start frame is sent while the model is still producing the call, with a
+	// placeholder rawInput (`{}` or just the shell cwd), and whose first
+	// in_progress tool_call_update carries the final input (possibly empty)
+	// at the moment the tool starts executing. MessageToolUse is emitted at that update: early
+	// enough for the daemon to charge a long tool to AgentToolWatchdog, and
+	// late enough to record the actual invocation. Unset keeps the existing
+	// start-frame handling for every other backend.
+	toolInputArrivesInProgress bool
+	// toolName optionally replaces the hermes title-based tool naming for a
+	// dialect that reports its own tool ids. name is the update's `name`
+	// field (absent on some dialects), title its `title`. Nil keeps
+	// hermesToolNameFromTitle.
+	toolName func(name, title, kind string) string
+	// toolOutputFromContent prefers a completed tool call's display content
+	// over its rawOutput. OpenCode's rawOutput is a metadata envelope (on 2.x
+	// it carries no output text at all); the content blocks hold what the tool
+	// printed.
+	toolOutputFromContent bool
+	// acceptUpdate can drop an individual session/update after the
+	// lifecycle gate above, with the update payload in hand. OpenCode 2.x
+	// uses it to keep a subagent's own text out of the parent's transcript.
+	// Nil accepts every update.
+	acceptUpdate func(updateType string, update json.RawMessage) bool
+
 	// pendingTools buffers the args for tool calls whose input streams in
 	// across multiple ACP tool_call_update messages (kimi does this —
 	// tokens from the LLM arrive one at a time, and each update carries
@@ -1223,9 +1293,13 @@ type hermesClient struct {
 	terminalCtx     context.Context
 	terminalCwd     string
 	terminalEnv     []string
-	terminalMu      sync.Mutex
-	terminals       map[string]*acpTerminal
-	nextTerminalID  int
+	// terminalOwner is the runtime the terminals run for. Its run scope
+	// covers them, so the session's end stops a terminal the agent never
+	// released, and whatever a terminal left behind.
+	terminalOwner  *exec.Cmd
+	terminalMu     sync.Mutex
+	terminals      map[string]*acpTerminal
+	nextTerminalID int
 }
 
 // pendingToolCall buffers state for a tool call while its arguments
@@ -1257,10 +1331,21 @@ func (c *hermesClient) request(ctx context.Context, method string, params any) (
 // that request use it to avoid advertising readiness before the provider has
 // received the lifecycle-starting frame.
 func (c *hermesClient) requestAndNotifySent(ctx context.Context, method string, params any, afterWrite func()) (json.RawMessage, error) {
+	return c.call(ctx, &pendingRPC{ch: make(chan rpcResult, 1), method: method}, params, afterWrite)
+}
+
+// commandAndNotifySent sends a session/prompt that carries a slash command
+// beside the primary prompt. Its response is returned as is and never feeds
+// onPromptDone, which belongs to the primary turn.
+func (c *hermesClient) commandAndNotifySent(ctx context.Context, params any, afterWrite func()) (json.RawMessage, error) {
+	return c.call(ctx, &pendingRPC{ch: make(chan rpcResult, 1), method: "session/prompt", command: true}, params, afterWrite)
+}
+
+func (c *hermesClient) call(ctx context.Context, pr *pendingRPC, params any, afterWrite func()) (json.RawMessage, error) {
+	method := pr.method
 	c.mu.Lock()
 	id := c.nextID
 	c.nextID++
-	pr := &pendingRPC{ch: make(chan rpcResult, 1), method: method}
 	c.pending[id] = pr
 	c.mu.Unlock()
 
@@ -1313,7 +1398,10 @@ func (c *hermesClient) handleLine(line string) {
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		return
 	}
+	c.handleEnvelope(raw)
+}
 
+func (c *hermesClient) handleEnvelope(raw map[string]json.RawMessage) {
 	// Agent → client request: has id + method (no result / error yet).
 	// Kimi and Hermes both use session/request_permission; if we don't
 	// answer, the agent blocks for its internal timeout and the task
@@ -1475,7 +1563,7 @@ func (c *hermesClient) handleAgentRequest(raw map[string]json.RawMessage) {
 			if grant {
 				c.cfg.Logger.Debug("auto-approved agent permission request", "method", method, "optionId", optionID)
 			} else {
-				c.cfg.Logger.Warn("no safe grant offered; selecting offered reject option", "method", method, "optionId", optionID)
+				c.cfg.Logger.Warn("not auto-granting (no safe grant, or a choice only a user can make); selecting offered reject option", "method", method, "optionId", optionID)
 			}
 		} else {
 			// The request offered nothing we can safely select: no safe grant
@@ -1573,13 +1661,27 @@ var acpSessionScopedOptionIDs = []string{"allow_session", "approve_for_session"}
 // opaque optionId, so unknown kinds fail closed. Order of preference:
 //
 //  1. a known session-scoped grant id;
-//  2. any single-use (kind=allow_once) grant;
+//  2. the single-use (kind=allow_once) grant, only when exactly one is
+//     offered;
 //  3. an offered single-use reject_once — deny just this action rather than
 //     reply "cancelled", which other ACP backends read as cancelling the
 //     whole prompt turn.
+//
+// ACP has no dedicated question method, so agents reuse request_permission
+// for choices nobody is attached to make: Kimi Code's AskUserQuestion
+// (q0_opt_N answers + a q0_skip) and multi-option plan_review (plan_opt_N),
+// ZeroClaw's choice-N. Every answer is kind=allow_once, so picking "the first
+// allow_once" fabricated the user's choice (GitHub multica#12366). Hence a
+// request titled AskUserQuestion, or one offering several allow_once options,
+// is never granted: it falls through to step 3 (the agent's skip / reject),
+// which agents read as "dismissed without an answer". An ordinary tool
+// approval offers a single allow_once and is unaffected.
 func selectACPPermissionOption(params json.RawMessage) (optionID string, grant bool, ok bool) {
 	var p struct {
-		Options []acpPermissionOption `json:"options"`
+		Options  []acpPermissionOption `json:"options"`
+		ToolCall struct {
+			Title string `json:"title"`
+		} `json:"toolCall"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &p); err != nil {
@@ -1587,20 +1689,22 @@ func selectACPPermissionOption(params json.RawMessage) (optionID string, grant b
 		}
 	}
 
-	// 1. A known session-scoped grant id, if actually offered with a grant kind.
-	for _, want := range acpSessionScopedOptionIDs {
-		for _, opt := range p.Options {
-			if opt.OptionID == want && isACPGrantKind(opt.Kind) {
-				return opt.OptionID, true, true
+	if !isACPChoiceRequest(p.ToolCall.Title, p.Options) {
+		// 1. A known session-scoped grant id, if actually offered with a grant kind.
+		for _, want := range acpSessionScopedOptionIDs {
+			for _, opt := range p.Options {
+				if opt.OptionID == want && isACPGrantKind(opt.Kind) {
+					return opt.OptionID, true, true
+				}
 			}
 		}
-	}
-	// 2. Any single-use grant. kind=allow_once is inherently scoped to this
-	//    one action, so it is safe regardless of the (opaque) optionId — this
-	//    also covers agents that use non-standard option ids.
-	for _, opt := range p.Options {
-		if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), acpKindAllowOnce) {
-			return opt.OptionID, true, true
+		// 2. The single-use grant. kind=allow_once is inherently scoped to
+		//    this one action, so it is safe regardless of the (opaque)
+		//    optionId — this also covers agents that use non-standard ids.
+		for _, opt := range p.Options {
+			if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), acpKindAllowOnce) {
+				return opt.OptionID, true, true
+			}
 		}
 	}
 	// 3. No safe grant: deny THIS action by selecting an offered reject_once.
@@ -1609,9 +1713,27 @@ func selectACPPermissionOption(params json.RawMessage) (optionID string, grant b
 			return opt.OptionID, false, true
 		}
 	}
-	// 4. Nothing safely selectable (empty, malformed, permanent-only, or
-	//    reject_always-only). Signal the caller to return a protocol error.
+	// 4. Nothing safely selectable (empty, malformed, permanent-only,
+	//    reject_always-only, or a choice with no skip). Signal the caller to
+	//    return a protocol error.
 	return "", false, false
+}
+
+// isACPChoiceRequest reports whether a session/request_permission asks for a
+// choice between answers rather than approval of one action: it is titled
+// AskUserQuestion, or it offers more than one kind=allow_once option (an
+// approval has exactly one way to say "yes, once").
+func isACPChoiceRequest(title string, options []acpPermissionOption) bool {
+	if strings.EqualFold(strings.TrimSpace(title), "AskUserQuestion") {
+		return true
+	}
+	allowOnce := 0
+	for _, opt := range options {
+		if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), acpKindAllowOnce) {
+			allowOnce++
+		}
+	}
+	return allowOnce > 1
 }
 
 // isACPGrantKind reports whether an ACP PermissionOptionKind grants the
@@ -1645,6 +1767,38 @@ func (e *acpRPCError) Error() string {
 	return fmt.Sprintf("%s: %s (code=%d)", e.Method, e.Message, e.Code)
 }
 
+// acpErrorDataDetail renders a JSON-RPC error `data` value for acpRPCError.
+// `data` carries the provider-specific reason (e.g. Kiro returns "No session
+// found with id" for code=-32603), so it is surfaced to show *why* the agent
+// failed instead of a bare "Internal error". Strings render unquoted, other
+// values as raw JSON. An object's `_meta` member is dropped: ACP reserves
+// `_meta` for extension metadata, not the error itself, and Qoder fills it
+// with account usage (`_meta.quota`) that the task failure classifier would
+// otherwise read as quota exhaustion. An object left empty renders nothing.
+func acpErrorDataDetail(data json.RawMessage) string {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		return s
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err == nil {
+		if _, ok := obj["_meta"]; ok {
+			delete(obj, "_meta")
+			if len(obj) == 0 {
+				return ""
+			}
+			if out, err := json.Marshal(obj); err == nil {
+				return string(out)
+			}
+		}
+	}
+	return string(data)
+}
+
 // isACPSessionErrorCode reports whether a JSON-RPC error code is one the ACP
 // runtimes have been observed to report a lost session under. It is a guard,
 // not the decision: -32000 and -32603 are generic, so the wording checks in
@@ -1655,8 +1809,7 @@ func isACPSessionErrorCode(code int) bool {
 
 // isACPSessionNotFound reports whether err is the agent rejecting a
 // session id it no longer knows. Runtimes signal this with codes and
-// wording that vary — Hermes says "Session not found" under -32603
-// (Internal error), Kiro puts "No session found with id ..." in
+// wording that vary — Kiro puts "No session found with id ..." in
 // `data` under -32603, and kimi-cli raises invalid_params (-32602)
 // with {"session_id": "Session not found"} in `data` for every
 // unknown-session path (src/kimi_cli/acp/server.py), Reasonix says
@@ -1666,6 +1819,11 @@ func isACPSessionErrorCode(code int) bool {
 // wording is discriminating and all of them are matched. The wording check
 // still carries the decision: -32000 is a generic server-error code, and a
 // transient failure reported under it must not read as a lost session.
+// Hermes no longer reports a lost session in words: at resume time see
+// isHermesResumeNotFound, at prompt time hermesResumeSessionLost. Its
+// structured not_found is deliberately not matched here, because this predicate
+// also serves set_model and prompt for every ACP backend, and at prompt time
+// that token does not prove the turn never started.
 func isACPSessionNotFound(err error) bool {
 	var rpcErr *acpRPCError
 	if !errors.As(err, &rpcErr) {
@@ -1761,25 +1919,10 @@ func (c *hermesClient) handleResponse(raw map[string]json.RawMessage) {
 			Data    json.RawMessage `json:"data"`
 		}
 		_ = json.Unmarshal(errData, &rpcErr)
-		// JSON-RPC `data` carries the provider-specific reason (e.g. Kiro
-		// returns "No session found with id" for code=-32603). Surface it
-		// in the wrapped error so daemon logs / UI can show *why* the
-		// agent failed instead of a bare "Internal error". `data` may be
-		// any JSON value: render strings unquoted, everything else as raw
-		// JSON.
-		detail := ""
-		if len(rpcErr.Data) > 0 && string(rpcErr.Data) != "null" {
-			var s string
-			if err := json.Unmarshal(rpcErr.Data, &s); err == nil {
-				detail = s
-			} else {
-				detail = string(rpcErr.Data)
-			}
-		}
-		pr.ch <- rpcResult{err: &acpRPCError{Method: pr.method, Code: rpcErr.Code, Message: rpcErr.Message, Data: detail}}
+		pr.ch <- rpcResult{err: &acpRPCError{Method: pr.method, Code: rpcErr.Code, Message: rpcErr.Message, Data: acpErrorDataDetail(rpcErr.Data)}}
 	} else {
 		// If this is a prompt response, extract usage and stop reason.
-		if pr.method == "session/prompt" {
+		if pr.method == "session/prompt" && !pr.command {
 			c.extractPromptResult(raw["result"])
 		}
 		pr.ch <- rpcResult{result: raw["result"]}
@@ -1870,6 +2013,9 @@ func (c *hermesClient) handleNotification(raw map[string]json.RawMessage) {
 
 	updateType, updateData := normalizeACPUpdate(params.Update)
 	if c.acceptNotification != nil && !c.acceptNotification(updateType) {
+		return
+	}
+	if c.acceptUpdate != nil && !c.acceptUpdate(updateType, updateData) {
 		return
 	}
 	if c.onActivity != nil {
@@ -1986,12 +2132,23 @@ func (c *hermesClient) handleToolCallStart(data json.RawMessage) {
 	if toolName == "" {
 		toolName = msg.Name
 	}
+	if c.toolName != nil {
+		toolName = c.toolName(msg.Name, msg.Title, msg.Kind)
+	}
 	rawInput := msg.RawInput
 	if rawInput == nil {
 		rawInput = msg.Input
 	}
 	if rawInput == nil {
 		rawInput = msg.Parameters
+	}
+
+	// The start frame's rawInput is a placeholder on this dialect; buffer
+	// the call and emit it from the first in_progress update instead (see
+	// toolInputArrivesInProgress).
+	if c.toolInputArrivesInProgress {
+		c.trackTool(msg.ToolCallID, &pendingToolCall{toolName: toolName})
+		return
 	}
 
 	// Hermes pre-populates rawInput on the initial tool_call — emit
@@ -2118,6 +2275,23 @@ func (c *hermesClient) handleToolCallUpdate(data json.RawMessage) {
 	// tool call, each carrying the cumulative args JSON so far.
 	if msg.Status != "completed" && msg.Status != "failed" {
 		if pending := c.getPendingTool(msg.ToolCallID); pending != nil && !pending.emitted {
+			if c.toolInputArrivesInProgress {
+				// in_progress means the tool is executing, so its input is
+				// final even when empty (a tool that takes no arguments).
+				if msg.Status == "in_progress" {
+					pending.input = rawInput
+					pending.emitted = true
+					if c.onMessage != nil {
+						c.onMessage(Message{
+							Type:   MessageToolUse,
+							Tool:   pending.toolName,
+							CallID: msg.ToolCallID,
+							Input:  rawInput,
+						})
+					}
+				}
+				return
+			}
 			if text := extractACPToolCallText(msg.Content); text != "" {
 				// kimi streams the full cumulative args on every frame;
 				// overwrite rather than concatenate.
@@ -2131,7 +2305,13 @@ func (c *hermesClient) handleToolCallUpdate(data json.RawMessage) {
 	pending := c.takePendingTool(msg.ToolCallID)
 	c.emitDeferredToolUse(pending, msg.ToolCallID, title, msg.Kind, rawInput)
 
-	output := acpRawText(msg.RawOutput)
+	var output string
+	if c.toolOutputFromContent {
+		output = extractACPToolCallText(msg.Content)
+	}
+	if output == "" {
+		output = acpRawText(msg.RawOutput)
+	}
 	if output == "" {
 		output = acpRawText(msg.Output)
 	}
@@ -2225,6 +2405,9 @@ func (c *hermesClient) emitDeferredToolUse(
 		// No record of the start frame — fall back to the update's own
 		// title/kind/rawInput so the UI at least sees the tool name.
 		toolName = hermesToolNameFromTitle(updateTitle, updateKind)
+		if c.toolName != nil {
+			toolName = c.toolName("", updateTitle, updateKind)
+		}
 		input = updateRawInput
 	}
 
@@ -2368,11 +2551,18 @@ func extractACPToolCallText(blocks []json.RawMessage) string {
 func (c *hermesClient) handleUsageUpdate(data json.RawMessage) {
 	var msg struct {
 		Usage json.RawMessage `json:"usage"`
+		// Hermes' cumulative per-run counters arrive on the ACP extensibility
+		// key: the standard `usage_update` carries only `size`/`used`, so
+		// `_meta.usage` is the only place those counters can reach the daemon
+		// mid-run. Same `_meta`-aware shape extractPromptResult already uses.
+		Meta json.RawMessage `json:"_meta"`
 	}
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return
 	}
-	c.mergeUsage(parseACPTokenUsageSnapshot(msg.Usage))
+	c.mergeUsage(parseACPTokenUsageSnapshot(msg.Usage).
+		withFallback(parseACPTokenUsageSnapshotFromMeta(msg.Meta)))
+	c.notifyUsage()
 }
 
 func (c *hermesClient) mergeUsage(usage acpUsageSnapshot) {
@@ -2385,6 +2575,35 @@ func (c *hermesClient) accumulatedUsage() TokenUsage {
 	c.usageMu.Lock()
 	defer c.usageMu.Unlock()
 	return c.usage.TokenUsage
+}
+
+// liveUsage is the mid-run view of the accumulator the terminal Result.Usage is
+// built from, keyed the same way so both reports upsert one (provider, model)
+// row. Nil means nothing is known yet: a run that has not completed a provider
+// call has to stay unknown on the board, not a reported zero.
+func (c *hermesClient) liveUsage() map[string]TokenUsage {
+	c.usageMu.Lock()
+	usage, model := c.usage.TokenUsage, c.usageModel
+	c.usageMu.Unlock()
+	if !acpUsagePresent(usage) {
+		return nil
+	}
+	if model == "" {
+		model = "unknown"
+	}
+	return map[string]TokenUsage{model: usage}
+}
+
+// notifyUsage passes the current snapshot to the daemon's live metering sink.
+// This runs on the stdout reader goroutine, so the callback is the daemon's own
+// non-blocking recorder — see agent.ExecOptions.OnUsage.
+func (c *hermesClient) notifyUsage() {
+	if c.onUsage == nil {
+		return
+	}
+	if usage := c.liveUsage(); usage != nil {
+		c.onUsage(usage)
+	}
 }
 
 // ── Helpers ──
@@ -2597,18 +2816,6 @@ func extractACPProvenanceSessionID(result json.RawMessage) string {
 		return ""
 	}
 	return strings.TrimSpace(r.Meta.Hermes.SessionProvenance.ACPSessionID)
-}
-
-// hermesTurnText prepends the caller's continuity notice when this task meant
-// to continue a conversation but the resume landed on a fresh session. Same
-// contract as the codex backend's codexTurnInput: the notice is empty whenever
-// the daemon's own prompt already carries it, so a turn can never pay for the
-// paragraph twice.
-func hermesTurnText(prompt string, resumeExpected, resumeLanded bool, notice string) string {
-	if resumeExpected && !resumeLanded {
-		return notice + prompt
-	}
-	return prompt
 }
 
 // buildHermesSessionParams constructs the params map for the ACP `session/new`
@@ -3117,9 +3324,15 @@ type acpProviderErrorSniffer struct {
 	kimiStyle bool // true for kimi: enables provider.api_error line detection
 	mu        sync.Mutex
 	remains   []byte   // buffer for a partial trailing line across writes
-	lines     []string // captured error lines, bounded
+	lines     []string // Kimi error lines, bounded
 	seen      map[string]bool
 	terminal  bool // sticky: at least one line matched acpTerminalErrorRe
+	// Other ACP runtimes need only the current block's summary. Retaining it
+	// separately prevents a long sequence of diagnostics from evicting the
+	// actionable detail or the header that gives it context.
+	errorHeader string
+	errorDetail string
+	errorStatus string
 	// echoJSON tracks an incomplete structured payload from a Python
 	// INFO/DEBUG root-logger record. The JSON scanner state is persisted
 	// across Write calls so only actual payload continuations are skipped.
@@ -3133,6 +3346,14 @@ type acpProviderErrorSniffer struct {
 // ACP agents typically prefix these with ⚠️ / ❌ and include an HTTP
 // status code or a non-retryable-error tag.
 var acpErrorHeaderRe = regexp.MustCompile(`(?:⚠️|❌|\[ERROR\]).*(?:BadRequestError|AuthenticationError|RateLimitError|HTTP [0-9]{3}|Non-retryable|API call failed)`)
+
+// Attempt headers start a new error block. Terminal summaries close that
+// block and can follow its actionable detail, so they are not block starts.
+var acpErrorAttemptRe = regexp.MustCompile(`(?:API call failed \(attempt \d+/\d+\)|Attempt \d+/\d+ failed)`)
+
+// A changed status starts a different failure even without an attempt header.
+// A same-status abort summary still belongs to the preceding detailed block.
+var acpErrorStatusRe = regexp.MustCompile(`HTTP [0-9]{3}\b`)
 
 // acpErrorDetailRe pulls the most useful single-line messages out of
 // the subsequent lines of the error block (the one whose "Error:" or
@@ -3271,11 +3492,16 @@ func (s *acpProviderErrorSniffer) Write(p []byte) (int, error) {
 			}
 		}
 		isKimiErr := s.kimiStyle && kimiProviderApiErrorRe.MatchString(line)
-		if !(acpErrorHeaderRe.MatchString(line) || acpErrorDetailRe.MatchString(line) || isKimiErr) {
+		isHeader := acpErrorHeaderRe.MatchString(line)
+		if !(isHeader || acpErrorDetailRe.MatchString(line) || isKimiErr) {
 			continue
 		}
 		if acpTerminalErrorRe.MatchString(line) || (s.kimiStyle && kimiTerminalErrorRe.MatchString(line)) {
 			s.terminal = true
+		}
+		if !s.kimiStyle {
+			s.captureErrorBlock(line, isHeader)
+			continue
 		}
 		if s.seen[line] {
 			continue
@@ -3287,6 +3513,26 @@ func (s *acpProviderErrorSniffer) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// captureErrorBlock retains only the current header and detail for non-Kimi runtimes.
+// Caller holds s.mu. Kimi keeps its provider.api_error parsing and dedup scope.
+func (s *acpProviderErrorSniffer) captureErrorBlock(line string, isHeader bool) {
+	status := acpErrorStatusRe.FindString(line)
+	if isHeader && (s.errorHeader == "" || acpErrorAttemptRe.MatchString(line) ||
+		(status != "" && s.errorStatus != "" && status != s.errorStatus)) {
+		s.errorHeader = line
+		s.errorDetail = ""
+		s.errorStatus = status
+	}
+	if s.errorHeader != "" && status != "" {
+		s.errorStatus = status
+	}
+	if m := acpErrorDetailRe.FindStringSubmatch(line); m != nil {
+		if detail := strings.TrimSpace(m[1]); detail != "" && (s.errorHeader != "" || s.errorDetail == "") {
+			s.errorDetail = detail
+		}
+	}
 }
 
 // Finalize must be called once after the process stderr pipe has been fully
@@ -3356,9 +3602,10 @@ func (s *acpProviderErrorSniffer) resetEchoJSON() {
 }
 
 // message returns a single-line summary suitable for the task
-// error field. Prefers the most specific "Error:" / "detail:"
-// fragment; falls back to the first captured header line; empty
-// when nothing useful was seen.
+// error field. Prefers a specific "Error:" / "detail:" fragment from
+// the latest provider-error block; falls back to that block's header.
+// Bare runtime errors keep their first detail; empty when nothing useful
+// was seen.
 //
 // NOTE: a non-empty message() can describe a *transient* per-attempt
 // warning that was followed by a successful retry. Code that flips
@@ -3468,9 +3715,42 @@ func (s *acpProviderErrorSniffer) messageLocked() string {
 		}
 	}
 
-	// Common path: non-kimi or kimi without a terminal provider.api_error line.
-	// Return the first detail tag, then fall back to the first header line.
-	for _, line := range s.lines {
+	if !s.kimiStyle {
+		if s.errorDetail != "" {
+			return acpTruncateError(prefix + s.errorDetail)
+		}
+		if s.errorHeader != "" {
+			return acpTruncateError(prefix + s.errorHeader)
+		}
+		return ""
+	}
+
+	// Kimi without a terminal provider.api_error line.
+	// Skip startup diagnostics before the first provider header, advancing
+	// only when a new attempt starts. Hermes can emit a generic abort summary
+	// AFTER the useful detail, so a terminal marker cannot define the start.
+	blockStart := -1
+	for i, line := range s.lines {
+		if acpErrorHeaderRe.MatchString(line) || (s.kimiStyle && kimiProviderApiErrorRe.MatchString(line)) {
+			if blockStart < 0 || acpErrorAttemptRe.MatchString(line) {
+				blockStart = i
+			}
+		}
+	}
+	if blockStart < 0 {
+		// Configuration failures such as "RuntimeError: No LLM provider
+		// configured" have no provider header. Preserve their existing path.
+		for _, line := range s.lines {
+			if m := acpErrorDetailRe.FindStringSubmatch(line); m != nil {
+				if detail := strings.TrimSpace(m[1]); detail != "" {
+					return acpTruncateError(prefix + detail)
+				}
+			}
+		}
+		return ""
+	}
+	for i := len(s.lines) - 1; i >= blockStart; i-- {
+		line := s.lines[i]
 		if m := acpErrorDetailRe.FindStringSubmatch(line); m != nil {
 			detail := strings.TrimSpace(m[1])
 			if detail != "" {
@@ -3478,12 +3758,9 @@ func (s *acpProviderErrorSniffer) messageLocked() string {
 			}
 		}
 	}
-	for _, line := range s.lines {
-		if acpErrorHeaderRe.MatchString(line) || (s.kimiStyle && kimiProviderApiErrorRe.MatchString(line)) {
-			return acpTruncateError(prefix + line)
-		}
-	}
-	return ""
+	// The opening header can itself contain the cause; a later generic
+	// "Aborting" summary must not replace it when no tagged detail exists.
+	return acpTruncateError(prefix + s.lines[blockStart])
 }
 
 // acpTruncateError bounds a persisted provider-error summary to

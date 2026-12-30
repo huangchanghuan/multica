@@ -542,8 +542,11 @@ func TestFinalizeKeepsWorktreeWhenCommitFails(t *testing.T) {
 	writeFile(t, filepath.Join(wt.Path, "agent-output.txt"), "irreplaceable work\n")
 
 	// Force every commit in this worktree to fail the way a signing setup the
-	// daemon can't satisfy would.
+	// daemon can't satisfy would. Pin the format: gpg.program is only used for
+	// openpgp, so a host whose global config signs with ssh or x509 would
+	// otherwise sign this commit with its real key and the commit would succeed.
 	gitRun(t, wt.Path, "config", "commit.gpgSign", "true")
+	gitRun(t, wt.Path, "config", "gpg.format", "openpgp")
 	gitRun(t, wt.Path, "config", "gpg.program", filepath.Join(repo, "definitely-not-a-real-gpg"))
 
 	outcome, err := wt.Finalize(worktreeTestLogger())
@@ -1527,6 +1530,67 @@ func TestPrepareLocalWorktreeForksWhenTheConversationBranchIsBusy(t *testing.T) 
 	finalizeOK(t, first)
 }
 
+// A task that already forked onto <branch>-<task key> because the conversation's
+// branch was busy can be re-dispatched under the same id (daemon restart,
+// stale-dispatch reclaim) while that branch is still busy. Its fallback name is
+// then taken by its own earlier attempt; failing on that made every re-dispatch
+// of the task fail with "a branch named ... already exists" (GH #9198).
+func TestPrepareLocalWorktreeRedispatchWhileTheConversationBranchIsBusy(t *testing.T) {
+	t.Parallel()
+	repo := newTestRepo(t)
+
+	first := prepareTurn(t, repo, "MUL-6881", turnOneTask)
+	writeFile(t, filepath.Join(first.WorkDir, "turn-one.txt"), "work from turn one\n")
+	finalizeOK(t, first)
+	// The user's own checkout now holds the conversation's branch.
+	gitRun(t, repo, "checkout", "agent/j/mul-6881")
+
+	attempt1 := prepareTurn(t, repo, "MUL-6881", turnTwoTask)
+	fallback := "agent/j/mul-6881-" + taskKey(turnTwoTask)
+	if attempt1.Branch != fallback {
+		t.Fatalf("first attempt branch = %q, want %q", attempt1.Branch, fallback)
+	}
+	// Each attempt dies mid-run with partial work committed; its worktree
+	// registration goes with the env root, its branch stays.
+	abandon := func(wt *LocalWorktree) string {
+		t.Helper()
+		writeFile(t, filepath.Join(wt.WorkDir, "partial.txt"), "partial work of "+wt.Branch+"\n")
+		gitRun(t, wt.Path, "add", "-A")
+		gitRun(t, wt.Path, "commit", "-m", "partial")
+		tip := gitRun(t, repo, "rev-parse", wt.Branch)
+		if err := os.RemoveAll(wt.Path); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, repo, "worktree", "prune")
+		return tip
+	}
+	kept := map[string]string{fallback: abandon(attempt1)}
+
+	// Re-dispatched twice more, back to back: the attempts land inside one
+	// second, so a second-granular suffix alone collides on the third.
+	var last *LocalWorktree
+	for i := 2; i <= 3; i++ {
+		wt := prepareTurn(t, repo, "MUL-6881", turnTwoTask)
+		if _, taken := kept[wt.Branch]; taken || !strings.HasPrefix(wt.Branch, fallback+"-") {
+			t.Fatalf("attempt %d branch = %q, want a fresh %s-<suffix>", i, wt.Branch, fallback)
+		}
+		if _, err := os.Stat(filepath.Join(wt.WorkDir, "turn-one.txt")); err != nil {
+			t.Errorf("attempt %d does not carry the conversation's work: %v", i, err)
+		}
+		if i < 3 {
+			kept[wt.Branch] = abandon(wt)
+		} else {
+			last = wt
+		}
+	}
+	for branch, tip := range kept {
+		if got := gitRun(t, repo, "rev-parse", branch); got != tip {
+			t.Errorf("earlier attempt's branch %s moved to %s, want it kept at %s", branch, got, tip)
+		}
+	}
+	finalizeOK(t, last)
+}
+
 // Once the user merges the branch, its tip carries nothing HEAD does not.
 // Continuing from it would leave the next turn behind the user's own commits.
 func TestPrepareLocalWorktreeRestartsAMergedConversationBranch(t *testing.T) {
@@ -2285,9 +2349,9 @@ func TestIsolatedPrepareCarriesTheStateFinalizeNeeds(t *testing.T) {
 	}
 	// The proofs Finalize makes all hang off state that crosses as JSON —
 	// createdBranch among them, without which a read-only turn keeps its branch.
-	if !wt.tracksState || wt.userState == "" || wt.owner != testBranchOwner || !wt.createdBranch {
-		t.Fatalf("state lost crossing the helper boundary: tracksState=%v userState=%q owner=%+v createdBranch=%v",
-			wt.tracksState, wt.userState, wt.owner, wt.createdBranch)
+	if !wt.tracksState || wt.userState == "" || wt.owner != testBranchOwner || !wt.createdBranch || wt.taskID != turnOneTask {
+		t.Fatalf("state lost crossing the helper boundary: tracksState=%v userState=%q owner=%+v createdBranch=%v taskID=%q",
+			wt.tracksState, wt.userState, wt.owner, wt.createdBranch, wt.taskID)
 	}
 
 	writeFile(t, filepath.Join(wt.WorkDir, "agent.txt"), "work from turn one\n")
@@ -2361,5 +2425,118 @@ func TestIsolatedPrepareKeepsTheReadOnlyBranchDrop(t *testing.T) {
 	}
 	if _, err := gitTry(t, repo, "rev-parse", "--verify", "agent/j/mul-6881"); err == nil {
 		t.Error("a turn that changed nothing left its branch behind")
+	}
+}
+
+func TestPrepareLocalWorktreeReuseEnvRoot(t *testing.T) {
+	repo := newTestRepo(t)
+	workspacesRoot := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	firstParams := PrepareParams{
+		WorkspacesRoot:  workspacesRoot,
+		WorkspaceID:     testBranchOwner.WorkspaceID,
+		TaskID:          turnOneTask,
+		IssueIdentifier: "MUL-12301",
+		Provider:        "claude",
+		AgentName:       "J",
+		Task: TaskContextForEnv{
+			IssueID: testBranchOwner.ConversationID,
+			AgentID: testBranchOwner.AgentID,
+		},
+		LocalWorktree: &LocalWorktreeParams{LocalPath: repo},
+	}
+	first, err := Prepare(firstParams, worktreeTestLogger())
+	if err != nil {
+		t.Fatalf("Prepare turn 1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(first.WorkDir, "turn1.txt"), []byte("from turn 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanupRuntimeConfig(first.WorkDir, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanupSidecars(first.RootDir); err != nil {
+		t.Fatal(err)
+	}
+	outcome := finalizeOK(t, first.LocalWorktree)
+	first.ReleaseLock()
+	if outcome.Branch != "agent/j/mul-12301" {
+		t.Fatalf("turn 1 branch = %q, want agent/j/mul-12301", outcome.Branch)
+	}
+
+	prov, err := ReadManagedEnvProvenance(first.RootDir)
+	if err != nil {
+		t.Fatalf("ReadManagedEnvProvenance: %v", err)
+	}
+	if prov.LocalWorktreeSource == "" {
+		t.Fatal("expected LocalWorktreeSource in ManagedEnvProvenance for local worktree env")
+	}
+
+	// Reject ReuseEnvRoot without EnvRootPreclaimed or LocalWorktree.
+	if _, err := Prepare(PrepareParams{
+		WorkspacesRoot: workspacesRoot,
+		WorkspaceID:    testBranchOwner.WorkspaceID,
+		TaskID:         turnTwoTask,
+		ReuseEnvRoot:   first.RootDir,
+		LocalWorktree:  &LocalWorktreeParams{LocalPath: repo},
+	}, worktreeTestLogger()); err == nil {
+		t.Fatal("Prepare accepted ReuseEnvRoot without EnvRootPreclaimed")
+	}
+	if _, err := Prepare(PrepareParams{
+		WorkspacesRoot:    workspacesRoot,
+		WorkspaceID:       testBranchOwner.WorkspaceID,
+		TaskID:            turnTwoTask,
+		EnvRootPreclaimed: true,
+		ReuseEnvRoot:      first.RootDir,
+	}, worktreeTestLogger()); err == nil {
+		t.Fatal("Prepare accepted ReuseEnvRoot without LocalWorktree")
+	}
+
+	// Reuse the prior env root across PrepareIsolated and verify the exact same
+	// WorkDir is recreated and turn 1's work continues.
+	second, err := PrepareIsolated(ctx, preparationHelperTestCommand(), PrepareParams{
+		WorkspacesRoot:    workspacesRoot,
+		WorkspaceID:       testBranchOwner.WorkspaceID,
+		TaskID:            turnTwoTask,
+		IssueIdentifier:   "MUL-12301",
+		Provider:          "claude",
+		AgentName:         "J",
+		EnvRootPreclaimed: true,
+		ReuseEnvRoot:      first.RootDir,
+		Task: TaskContextForEnv{
+			IssueID: testBranchOwner.ConversationID,
+			AgentID: testBranchOwner.AgentID,
+		},
+		LocalWorktree: &LocalWorktreeParams{LocalPath: repo},
+	}, worktreeTestLogger())
+	if err != nil {
+		t.Fatalf("PrepareIsolated turn 2: %v", err)
+	}
+	defer second.LocalWorktree.Discard(worktreeTestLogger())
+
+	if second.RootDir != first.RootDir || second.WorkDir != first.WorkDir {
+		t.Fatalf("turn 2 paths = (%q, %q), want (%q, %q)", second.RootDir, second.WorkDir, first.RootDir, first.WorkDir)
+	}
+	if !second.LocalWorktree.Continued || second.LocalWorktree.Branch != outcome.Branch {
+		t.Fatalf("turn 2 worktree = (continued=%v branch=%q), want (true, %q)", second.LocalWorktree.Continued, second.LocalWorktree.Branch, outcome.Branch)
+	}
+	if _, err := os.Stat(filepath.Join(second.WorkDir, "turn1.txt")); err != nil {
+		t.Fatalf("turn 2 missing turn 1 file: %v", err)
+	}
+
+	// Missing ReuseEnvRoot surfaces ErrReuseEnvRootUnavailable across PrepareIsolated.
+	missingRoot := filepath.Join(workspacesRoot, "nonexistent-root")
+	_, err = PrepareIsolated(ctx, preparationHelperTestCommand(), PrepareParams{
+		WorkspacesRoot:    workspacesRoot,
+		WorkspaceID:       testBranchOwner.WorkspaceID,
+		TaskID:            turnTwoTask,
+		EnvRootPreclaimed: true,
+		ReuseEnvRoot:      missingRoot,
+		LocalWorktree:     &LocalWorktreeParams{LocalPath: repo},
+	}, worktreeTestLogger())
+	if !errors.Is(err, ErrReuseEnvRootUnavailable) {
+		t.Fatalf("missing ReuseEnvRoot err = %v, want errors.Is(ErrReuseEnvRootUnavailable)", err)
 	}
 }

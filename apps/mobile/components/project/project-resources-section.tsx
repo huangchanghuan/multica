@@ -34,7 +34,6 @@ export function ProjectResourcesSection({ projectId, onAdd }: Props) {
   const { data: resources, isLoading } = useQuery(
     projectResourcesOptions(wsId, projectId),
   );
-  const remove = useDeleteProjectResource(projectId);
 
   const onOpen = async (resource: ProjectResource) => {
     const url = getResourceUrl(resource);
@@ -45,29 +44,22 @@ export function ProjectResourcesSection({ projectId, onAdd }: Props) {
     }
   };
 
-  const onLongPress = (resource: ProjectResource) => {
-    Alert.alert(
-      t("resources.detach_title"),
-      describeResource(resource),
-      [
-        { text: t("common:actions.cancel"), style: "cancel" },
-        {
-          text: t("resources.detach"),
-          style: "destructive",
-          onPress: () => remove.mutate(resource.id),
-        },
-      ],
-    );
-  };
-
   return (
     <View>
-      <View className="flex-row items-center justify-between px-4 py-2 bg-background">
-        <Text className="text-xs uppercase tracking-wider text-muted-foreground font-medium">
+      <View className="flex-row items-center justify-between gap-2 px-4 py-2 bg-background">
+        <Text
+          className="flex-1 min-w-0 text-xs uppercase tracking-wider text-muted-foreground font-medium"
+          numberOfLines={1}
+        >
           {t("resources.title")}
         </Text>
-        <Pressable onPress={onAdd} className="px-2 py-1 active:bg-secondary rounded-xs">
-            <Text className="text-xs text-brand">{t("resources.add")}</Text>
+        <Pressable
+          onPress={onAdd}
+          className="shrink-0 px-2 py-1 active:bg-secondary rounded-xs"
+        >
+          <Text className="text-xs text-brand" numberOfLines={1}>
+            {t("resources.add")}
+          </Text>
         </Pressable>
       </View>
       {isLoading ? (
@@ -86,7 +78,6 @@ export function ProjectResourcesSection({ projectId, onAdd }: Props) {
             key={resource.id}
             resource={resource}
             onPress={() => onOpen(resource)}
-            onLongPress={() => onLongPress(resource)}
           />
         ))
       )}
@@ -97,26 +88,47 @@ export function ProjectResourcesSection({ projectId, onAdd }: Props) {
 function ResourceRow({
   resource,
   onPress,
-  onLongPress,
 }: {
   resource: ProjectResource;
   onPress: () => void;
-  onLongPress: () => void;
 }) {
   const { colorScheme } = useColorScheme();
+  const { t } = useT("projects");
+  const remove = useDeleteProjectResource(resource.project_id);
+  const onLongPress = () => {
+    if (remove.isPending) return;
+    Alert.alert(
+      t("resources.detach_title"),
+      describeResource(resource),
+      [
+        { text: t("common:actions.cancel"), style: "cancel" },
+        {
+          text: t("resources.detach"),
+          style: "destructive",
+          onPress: () => remove.mutate(resource.id),
+        },
+      ],
+    );
+  };
   return (
     <Pressable
       onPress={onPress}
       onLongPress={onLongPress}
+      disabled={remove.isPending}
+      accessibilityState={{ disabled: remove.isPending, busy: remove.isPending }}
       delayLongPress={400}
       className="flex-row items-center gap-3 px-4 py-2.5 active:bg-secondary border-t border-border"
     >
-      <Ionicons
-        name={iconFor(resource.resource_type)}
-        size={16}
-        color={THEME[colorScheme].mutedForeground}
-      />
-      <View className="flex-1">
+      {remove.isPending ? (
+        <ActivityIndicator size="small" />
+      ) : (
+        <Ionicons
+          name={iconFor(resource.resource_type)}
+          size={16}
+          color={THEME[colorScheme].mutedForeground}
+        />
+      )}
+      <View className="flex-1 min-w-0">
         <Text className="text-sm text-foreground" numberOfLines={1}>
           {resource.label ?? describeResource(resource)}
         </Text>
@@ -129,13 +141,16 @@ function ResourceRow({
             takes the first slot, and this is the one project setting that
             silently changes what every task starts from. */}
         {checkoutRefOf(resource) ? (
-          <View className="flex-row items-center gap-1">
+          <View className="flex-row items-center gap-1 min-w-0">
             <Ionicons
               name="git-branch-outline"
               size={11}
               color={THEME[colorScheme].mutedForeground}
             />
-            <Text className="text-xs text-muted-foreground" numberOfLines={1}>
+            <Text
+              className="flex-1 text-xs text-muted-foreground"
+              numberOfLines={1}
+            >
               {checkoutRefOf(resource)}
             </Text>
           </View>

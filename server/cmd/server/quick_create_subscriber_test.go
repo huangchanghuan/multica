@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -60,7 +61,7 @@ func TestQuickCreateFailure_DoesNotSubscribeRequester(t *testing.T) {
 		t.Fatalf("EnqueueQuickCreateTask: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, task.ID)
 	})
 
 	if _, err := testPool.Exec(ctx,
@@ -69,8 +70,8 @@ func TestQuickCreateFailure_DoesNotSubscribeRequester(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dispatch task: %v", err)
 	}
-	if _, err := queries.StartAgentTask(ctx, task.ID); err != nil {
-		t.Fatalf("StartAgentTask: %v", err)
+	if _, err := queries.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: task.ID}); err != nil {
+		t.Fatalf("StartAgentTaskWithSupplement: %v", err)
 	}
 
 	// No issue with origin_type=quick_create + this task id exists. Completion
@@ -129,7 +130,7 @@ func TestQuickCreateFailure_SurfacesAgentOutput(t *testing.T) {
 		t.Fatalf("EnqueueQuickCreateTask: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, task.ID)
 		deleteInboxForTask(task.ID)
 	})
 
@@ -139,8 +140,8 @@ func TestQuickCreateFailure_SurfacesAgentOutput(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dispatch task: %v", err)
 	}
-	if _, err := queries.StartAgentTask(ctx, task.ID); err != nil {
-		t.Fatalf("StartAgentTask: %v", err)
+	if _, err := queries.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: task.ID}); err != nil {
+		t.Fatalf("StartAgentTaskWithSupplement: %v", err)
 	}
 
 	// No issue is created; the agent exits with the CLI duplicate error as its
@@ -201,7 +202,7 @@ func TestQuickCreateLookupFault_WritesUnconfirmedInbox(t *testing.T) {
 		t.Fatalf("EnqueueQuickCreateTask: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, task.ID)
 		deleteInboxForTask(task.ID)
 	})
 
@@ -211,8 +212,8 @@ func TestQuickCreateLookupFault_WritesUnconfirmedInbox(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dispatch task: %v", err)
 	}
-	if _, err := queries.StartAgentTask(ctx, task.ID); err != nil {
-		t.Fatalf("StartAgentTask: %v", err)
+	if _, err := queries.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: task.ID}); err != nil {
+		t.Fatalf("StartAgentTaskWithSupplement: %v", err)
 	}
 
 	// Completion runs against a Queries whose origin lookup always faults. The
@@ -282,7 +283,7 @@ func TestQuickCreateFailure_RedactsAgentOutput(t *testing.T) {
 		t.Fatalf("EnqueueQuickCreateTask: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, task.ID)
 		deleteInboxForTask(task.ID)
 	})
 
@@ -292,8 +293,8 @@ func TestQuickCreateFailure_RedactsAgentOutput(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dispatch task: %v", err)
 	}
-	if _, err := queries.StartAgentTask(ctx, task.ID); err != nil {
-		t.Fatalf("StartAgentTask: %v", err)
+	if _, err := queries.StartAgentTaskWithSupplement(ctx, db.StartAgentTaskWithSupplementParams{TaskID: task.ID}); err != nil {
+		t.Fatalf("StartAgentTaskWithSupplement: %v", err)
 	}
 
 	// Fake, non-functional token shaped like a real GitHub PAT.
@@ -351,7 +352,7 @@ func TestQuickCreateLookupCancelled_StillWritesUnconfirmedInbox(t *testing.T) {
 		t.Fatalf("EnqueueQuickCreateTask: %v", err)
 	}
 	t.Cleanup(func() {
-		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, task.ID)
+		testPool.Exec(context.Background(), testutil.DeleteTaskByID, task.ID)
 		deleteInboxForTask(task.ID)
 	})
 
@@ -361,8 +362,8 @@ func TestQuickCreateLookupCancelled_StillWritesUnconfirmedInbox(t *testing.T) {
 	); err != nil {
 		t.Fatalf("dispatch task: %v", err)
 	}
-	if _, err := queries.StartAgentTask(setupCtx, task.ID); err != nil {
-		t.Fatalf("StartAgentTask: %v", err)
+	if _, err := queries.StartAgentTaskWithSupplement(setupCtx, db.StartAgentTaskWithSupplementParams{TaskID: task.ID}); err != nil {
+		t.Fatalf("StartAgentTaskWithSupplement: %v", err)
 	}
 
 	// The completion transaction runs on a healthy context; the context dies at

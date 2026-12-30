@@ -160,6 +160,96 @@ func TestKiroBackendSetModelFailureFailsTask(t *testing.T) {
 	}
 }
 
+// The daemon persists the resume pointer when a backend reports it on a
+// MessageStatus (PinTaskSession). Kiro only returned the id in the final
+// Result, so a daemon shutdown mid-run left nothing to resume and the
+// runtime_recovery retry started the whole task over.
+func TestKiroBackendReportsSessionIDBeforePromptCompletes(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, resumeID, want string
+	}{
+		{name: "fresh", want: "ses_new"},
+		{name: "resumed", resumeID: "ses_loaded", want: "ses_loaded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// session/prompt is received but never answered: the turn is still in
+			// flight when the run is interrupted.
+			script := strings.Replace(fakeKiroACPScript(),
+				`*'"method":"session/prompt"'*)`,
+				`*'"method":"session/prompt"'*)
+      continue
+      ;;
+    *'"method":"unused"'*)`, 1)
+			fakePath := filepath.Join(t.TempDir(), "kiro-cli")
+			writeTestExecutable(t, fakePath, []byte(script))
+
+			backend, err := New("kiro", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+			if err != nil {
+				t.Fatalf("new kiro backend: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			session, err := backend.Execute(ctx, "long task", ExecOptions{
+				ResumeSessionID: tt.resumeID,
+				Timeout:         10 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+
+			for {
+				select {
+				case msg, ok := <-session.Messages:
+					if !ok {
+						t.Fatal("messages closed before the session id was reported")
+					}
+					if msg.Type != MessageStatus {
+						continue
+					}
+					if msg.Status != "running" || msg.SessionID != tt.want {
+						t.Fatalf("status message = %+v, want running with session %q", msg, tt.want)
+					}
+					return
+				case result := <-session.Result:
+					t.Fatalf("run ended before the session id was reported: %+v", result)
+				}
+			}
+		})
+	}
+}
+
+// A session whose model could not be set never ran a prompt, so its id must not
+// be pinned either: FailAgentTask keeps a pinned id (GH #8116).
+func TestKiroBackendDoesNotReportSessionIDWhenSetModelFails(t *testing.T) {
+	t.Parallel()
+
+	fakePath := filepath.Join(t.TempDir(), "kiro-cli")
+	writeTestExecutable(t, fakePath, []byte(fakeKiroACPScript()))
+	backend, err := New("kiro", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatalf("new kiro backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt-ignored", ExecOptions{Model: "bogus-model", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	for msg := range session.Messages {
+		if msg.SessionID != "" {
+			t.Errorf("reported session id %q for a session that never ran a prompt", msg.SessionID)
+		}
+	}
+	if result := <-session.Result; result.Status != "failed" {
+		t.Fatalf("expected status=failed, got %q", result.Status)
+	}
+}
+
 func TestKiroBackendAttributesUsageToCurrentModel(t *testing.T) {
 	t.Parallel()
 
@@ -397,9 +487,32 @@ func TestKiroIssueCommentAddCommand(t *testing.T) {
 		{`sh -c "multica issue comment add issue-1 --content-file ./reply.md"`, true},
 		{`bash -c 'multica issue comment add issue-1'`, true},
 		{`/bin/sh -c "multica issue comment add issue-1"`, true},
+		{`"$MULTICA_CLI_PATH" issue comment add issue-1 --content-file ./reply.md`, true},
+		{`"$MULTICA_CLI_PATH" issue comment add issue-1 --content-file ./reply.md --output table && rm ./reply.md`, true},
+		{`${MULTICA_CLI_PATH} issue comment add issue-1`, true},
+		{`"${MULTICA_CLI_PATH}" issue comment add issue-1`, true},
+		{`'/Applications/Multica App/bin/multica' issue comment add issue-1`, true},
+		{`"/Applications/Multica App/bin/multica" issue comment add issue-1`, true},
+		{`MULTICA_TOKEN=x "$MULTICA_CLI_PATH" issue comment add issue-1`, true},
+		{`sh -c '"$MULTICA_CLI_PATH" issue comment add issue-1'`, true},
+		{`bash -c '"/Applications/Multica App/bin/multica" issue comment add issue-1'`, true},
+		{`& "$env:MULTICA_CLI_PATH" issue comment add issue-1 --content-file ./reply.md`, true},
+		{`& $env:MULTICA_CLI_PATH issue comment add issue-1`, true},
+		{`& "${env:MULTICA_CLI_PATH}" issue comment add issue-1`, true},
+		{`& "C:\Program Files\Multica\multica.exe" issue comment add issue-1`, true},
+		{`& 'C:\Program Files\Multica\multica.exe' issue comment add issue-1`, true},
 		{"multica issue get issue-1", false},
 		{"echo multica issue comment add issue-1", false},
 		{`sh -c "echo multica issue comment add issue-1"`, false},
+		{`echo "$MULTICA_CLI_PATH" issue comment add issue-1`, false},
+		{`echo done; "$MULTICA_CLI_PATH" issue comment add issue-1`, false},
+		{`sh -c 'echo "$MULTICA_CLI_PATH" issue comment add issue-1'`, false},
+		{`& echo "$env:MULTICA_CLI_PATH" issue comment add issue-1`, false},
+		{`"$MULTICA_CLI_PATH" issue get issue-1`, false},
+		{`"$OTHER_CLI_PATH" issue comment add issue-1`, false},
+		{`& "$env:OTHER_CLI_PATH" issue comment add issue-1`, false},
+		{`"/Applications/Multica App/bin/not-multica" issue comment add issue-1`, false},
+		{`"$MULTICA_CLI_PATH issue comment add issue-1`, false},
 		{"FOO=bar", false},
 		{"", false},
 	}
@@ -494,10 +607,7 @@ const closeErrorFrame = `printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603
 // close handshake. `toolName` picks a title that does NOT normalize to
 // "terminal"; `command` selects goal_complete (empty) vs comment-add.
 func fakeKiroACPRunningToolCloseErrorScript(toolName, command string) string {
-	params := `{}`
-	if command != "" {
-		params = `{"command":"` + command + `"}`
-	}
+	params, _ := json.Marshal(map[string]string{"command": command})
 	return `#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -509,7 +619,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_running"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/notification","params":{"sessionId":"ses_running","update":{"type":"ToolCall","toolCallId":"tc-running","name":"` + toolName + `","status":"pending","parameters":` + params + `}}}\n'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/notification","params":{"sessionId":"ses_running","update":{"type":"ToolCall","toolCallId":"tc-running","name":"` + toolName + `","status":"pending","parameters":` + string(params) + `}}}'
       ` + closeErrorFrame + `
       exit 0
       ;;
@@ -553,10 +663,7 @@ func TestKiroBackendDoesNotCompleteRunningGoalCompleteWithoutResult(t *testing.T
 // before the -32603 close handshake. `toolName` deliberately uses a title that
 // does NOT normalize to "terminal" to prove recognition is title-independent.
 func fakeKiroACPCompletedToolCloseErrorScript(toolName, command string) string {
-	params := `{}`
-	if command != "" {
-		params = `{"command":"` + command + `"}`
-	}
+	params, _ := json.Marshal(map[string]string{"command": command})
 	return `#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -568,7 +675,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"ses_completed"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/notification","params":{"sessionId":"ses_completed","update":{"type":"ToolCall","toolCallId":"tc-done","name":"` + toolName + `","status":"pending","parameters":` + params + `}}}\n'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/notification","params":{"sessionId":"ses_completed","update":{"type":"ToolCall","toolCallId":"tc-done","name":"` + toolName + `","status":"pending","parameters":` + string(params) + `}}}'
       printf '{"jsonrpc":"2.0","method":"session/notification","params":{"sessionId":"ses_completed","update":{"type":"ToolCallUpdate","toolCallId":"tc-done","status":"completed","name":"` + toolName + `","output":"ok"}}}\n'
       ` + closeErrorFrame + `
       exit 0
@@ -594,6 +701,33 @@ func TestKiroBackendTreatsCompletedCommentAddWithNonTerminalTitleAsCompleted(t *
 	}
 	if result.Error != "" {
 		t.Fatalf("expected close-handshake error to be suppressed, got %q", result.Error)
+	}
+}
+
+func TestKiroBackendPreservesPinnedCLICommentResult(t *testing.T) {
+	t.Parallel()
+	const command = `"$MULTICA_CLI_PATH" issue comment add issue-1 --content-file ./reply.md`
+	completed := fakeKiroACPCompletedToolCloseErrorScript("execute_bash", command)
+	for _, tc := range []struct {
+		name, script, wantStatus string
+	}{
+		{"completed comment", completed, "completed"},
+		{"failed comment", strings.Replace(completed, `"status":"completed"`, `"status":"failed"`, 1), "failed"},
+		{"comment without result", fakeKiroACPRunningToolCloseErrorScript("execute_bash", command), "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			result := runKiroCloseErrorScript(t, tc.script)
+			if result.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q (error=%q)", result.Status, tc.wantStatus, result.Error)
+			}
+			if tc.wantStatus == "completed" && result.Error != "" {
+				t.Fatalf("completed comment retained close error: %q", result.Error)
+			}
+			if tc.wantStatus == "failed" && !strings.Contains(result.Error, "Kiro failed to generate a response") {
+				t.Fatalf("unsuccessful comment lost close error: %q", result.Error)
+			}
+		})
 	}
 }
 
@@ -1007,9 +1141,13 @@ func TestKiroBackendUsesSessionLoadForResume(t *testing.T) {
 	if usage := result.Usage["unknown"]; usage != (TokenUsage{InputTokens: 2, OutputTokens: 1, CacheReadTokens: 7, CacheWriteTokens: 3, CostUSDTicks: 900}) {
 		t.Fatalf("usage = %+v, want all prompt-result fields", usage)
 	}
-	if len(messages) != 3 {
-		t.Fatalf("messages = %+v, want current tool use, tool result, and text only", messages)
+	if len(messages) != 4 {
+		t.Fatalf("messages = %+v, want session status, current tool use, tool result, and text only", messages)
 	}
+	if messages[0].Type != MessageStatus || messages[0].SessionID != "ses_existing" {
+		t.Fatalf("messages[0] = %+v, want status with session ses_existing", messages[0])
+	}
+	messages = messages[1:]
 	if messages[0].Type != MessageToolUse {
 		t.Fatalf("messages[0].Type = %v, want MessageToolUse", messages[0].Type)
 	}

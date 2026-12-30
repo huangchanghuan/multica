@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 
@@ -40,22 +41,24 @@ import (
 // (AppID, AppSecretEncrypted, TenantKey, BotOpenID, BotUnionID, Region) come
 // from the JSONB config; the rest are flat columns.
 type Installation struct {
-	ID                 pgtype.UUID
-	WorkspaceID        pgtype.UUID
-	AgentID            pgtype.UUID
-	AppID              string
-	AppSecretEncrypted []byte
-	TenantKey          pgtype.Text
-	BotOpenID          string
-	InstallerUserID    pgtype.UUID
-	Status             string
-	WsLeaseToken       pgtype.Text
-	WsLeaseExpiresAt   pgtype.Timestamptz
-	InstalledAt        pgtype.Timestamptz
-	CreatedAt          pgtype.Timestamptz
-	UpdatedAt          pgtype.Timestamptz
-	BotUnionID         pgtype.Text
-	Region             string
+	BindingGeneration      string
+	FirstMessageReceivedAt *time.Time
+	ID                     pgtype.UUID
+	WorkspaceID            pgtype.UUID
+	AgentID                pgtype.UUID
+	AppID                  string
+	AppSecretEncrypted     []byte
+	TenantKey              pgtype.Text
+	BotOpenID              string
+	InstallerUserID        pgtype.UUID
+	Status                 string
+	WsLeaseToken           pgtype.Text
+	WsLeaseExpiresAt       pgtype.Timestamptz
+	InstalledAt            pgtype.Timestamptz
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	BotUnionID             pgtype.Text
+	Region                 string
 }
 
 // UserBinding is the flat view of a channel_user_binding row. ChannelUserID is
@@ -67,6 +70,7 @@ type UserBinding struct {
 	InstallationID pgtype.UUID
 	ChannelUserID  string
 	UnionID        pgtype.Text
+	DisplayName    string
 	BoundAt        pgtype.Timestamptz
 }
 
@@ -110,9 +114,11 @@ type BindingTokenRow struct {
 	WorkspaceID    pgtype.UUID
 	InstallationID pgtype.UUID
 	ChannelUserID  string
-	ExpiresAt      pgtype.Timestamptz
-	ConsumedAt     pgtype.Timestamptz
-	CreatedAt      pgtype.Timestamptz
+	// DisplayName is the sender's name when the token was minted, or "".
+	DisplayName string
+	ExpiresAt   pgtype.Timestamptz
+	ConsumedAt  pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
 }
 
 // OutboundCardMessage is the flat view of a channel_outbound_card_message row.
@@ -132,17 +138,21 @@ type OutboundCardMessage struct {
 // rather than as a json []byte field, so MIME-wrapped base64 from the SQL
 // backfill round-trips too. omitempty mirrors the migration's jsonb_strip_nulls.
 type feishuInstallConfig struct {
-	AppID              string `json:"app_id"`
-	AppSecretEncrypted string `json:"app_secret_encrypted,omitempty"`
-	TenantKey          string `json:"tenant_key,omitempty"`
-	BotOpenID          string `json:"bot_open_id,omitempty"`
-	BotUnionID         string `json:"bot_union_id,omitempty"`
-	Region             string `json:"region,omitempty"`
+	BindingGeneration      string     `json:"binding_generation,omitempty"`
+	FirstMessageReceivedAt *time.Time `json:"first_message_received_at,omitempty"`
+	AppID                  string     `json:"app_id"`
+	AppSecretEncrypted     string     `json:"app_secret_encrypted,omitempty"`
+	TenantKey              string     `json:"tenant_key,omitempty"`
+	BotOpenID              string     `json:"bot_open_id,omitempty"`
+	BotUnionID             string     `json:"bot_union_id,omitempty"`
+	Region                 string     `json:"region,omitempty"`
 }
 
 // feishuBindingConfig is the JSON shape of channel_user_binding.config.
 type feishuBindingConfig struct {
 	UnionID string `json:"union_id,omitempty"`
+	// DisplayName uses the key every channel shares (engine.UserBindingConfig).
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 // installationFromRow decodes a channel_installation row (flat columns + JSONB
@@ -159,22 +169,24 @@ func installationFromRow(row db.ChannelInstallation) (Installation, error) {
 		return Installation{}, fmt.Errorf("decode app_secret_encrypted: %w", err)
 	}
 	return Installation{
-		ID:                 row.ID,
-		WorkspaceID:        row.WorkspaceID,
-		AgentID:            row.AgentID,
-		AppID:              cfg.AppID,
-		AppSecretEncrypted: secret,
-		TenantKey:          textOrNull(cfg.TenantKey),
-		BotOpenID:          cfg.BotOpenID,
-		InstallerUserID:    row.InstallerUserID,
-		Status:             row.Status,
-		WsLeaseToken:       row.WsLeaseToken,
-		WsLeaseExpiresAt:   row.WsLeaseExpiresAt,
-		InstalledAt:        row.InstalledAt,
-		CreatedAt:          row.CreatedAt,
-		UpdatedAt:          row.UpdatedAt,
-		BotUnionID:         textOrNull(cfg.BotUnionID),
-		Region:             cfg.Region,
+		BindingGeneration:      cfg.BindingGeneration,
+		FirstMessageReceivedAt: cfg.FirstMessageReceivedAt,
+		ID:                     row.ID,
+		WorkspaceID:            row.WorkspaceID,
+		AgentID:                row.AgentID,
+		AppID:                  cfg.AppID,
+		AppSecretEncrypted:     secret,
+		TenantKey:              textOrNull(cfg.TenantKey),
+		BotOpenID:              cfg.BotOpenID,
+		InstallerUserID:        row.InstallerUserID,
+		Status:                 row.Status,
+		WsLeaseToken:           row.WsLeaseToken,
+		WsLeaseExpiresAt:       row.WsLeaseExpiresAt,
+		InstalledAt:            row.InstalledAt,
+		CreatedAt:              row.CreatedAt,
+		UpdatedAt:              row.UpdatedAt,
+		BotUnionID:             textOrNull(cfg.BotUnionID),
+		Region:                 cfg.Region,
 	}, nil
 }
 
@@ -182,11 +194,13 @@ func installationFromRow(row db.ChannelInstallation) (Installation, error) {
 // feishu fields of an Installation. The secret is emitted as unwrapped base64.
 func encodeInstallConfig(inst Installation) ([]byte, error) {
 	cfg := feishuInstallConfig{
-		AppID:      inst.AppID,
-		TenantKey:  inst.TenantKey.String,
-		BotOpenID:  inst.BotOpenID,
-		BotUnionID: inst.BotUnionID.String,
-		Region:     inst.Region,
+		BindingGeneration:      inst.BindingGeneration,
+		FirstMessageReceivedAt: inst.FirstMessageReceivedAt,
+		AppID:                  inst.AppID,
+		TenantKey:              inst.TenantKey.String,
+		BotOpenID:              inst.BotOpenID,
+		BotUnionID:             inst.BotUnionID.String,
+		Region:                 inst.Region,
 	}
 	if len(inst.AppSecretEncrypted) > 0 {
 		cfg.AppSecretEncrypted = base64.StdEncoding.EncodeToString(inst.AppSecretEncrypted)
@@ -209,16 +223,17 @@ func userBindingFromRow(row db.ChannelUserBinding) (UserBinding, error) {
 		InstallationID: row.InstallationID,
 		ChannelUserID:  row.ChannelUserID,
 		UnionID:        textOrNull(cfg.UnionID),
+		DisplayName:    cfg.DisplayName,
 		BoundAt:        row.BoundAt,
 	}, nil
 }
 
 // encodeBindingConfig builds channel_user_binding.config from a UserBinding.
-// Returns the JSON null-stripped (an absent union_id is "{}"), so the
-// upsert's `config || jsonb_strip_nulls(EXCLUDED.config)` merge never clobbers
-// a previously-captured union_id with this write.
+// Absent fields are omitted (nothing captured is "{}"), so the upsert's
+// `config || jsonb_strip_nulls(EXCLUDED.config)` merge never clobbers a
+// previously-captured value with this write.
 func encodeBindingConfig(b UserBinding) ([]byte, error) {
-	return json.Marshal(feishuBindingConfig{UnionID: b.UnionID.String})
+	return json.Marshal(feishuBindingConfig{UnionID: b.UnionID.String, DisplayName: b.DisplayName})
 }
 
 // chatSessionBindingFromRow copies a channel_chat_session_binding row into the
@@ -257,6 +272,7 @@ func bindingTokenFromRow(row db.ChannelBindingToken) BindingTokenRow {
 		WorkspaceID:    row.WorkspaceID,
 		InstallationID: row.InstallationID,
 		ChannelUserID:  row.ChannelUserID,
+		DisplayName:    row.ChannelUserName,
 		ExpiresAt:      row.ExpiresAt,
 		ConsumedAt:     row.ConsumedAt,
 		CreatedAt:      row.CreatedAt,

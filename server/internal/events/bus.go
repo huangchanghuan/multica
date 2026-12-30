@@ -28,6 +28,34 @@ type Event struct {
 	TaskID                string
 	ChatSessionID         string
 	ChannelReactionTarget *ChannelReactionTarget `json:"-"`
+
+	// ChatSessionOwnerID is the creator of the chat session the event belongs
+	// to. A chat session is creator-private, so the realtime layer delivers
+	// chat events and chat-task transcript events only to this user, and drops
+	// them when it is empty rather than falling back to workspace fanout.
+	ChatSessionOwnerID string
+
+	// MemberPrivateUserID marks an event as private to one member of
+	// WorkspaceID, such as their own preferences or a private saved view. The
+	// realtime layer delivers it only to that user's connections bound to
+	// WorkspaceID.
+	MemberPrivateUserID string
+
+	// ToolDetailsRestricted marks a task:message from an agent that restricts
+	// its tool inputs and outputs to ToolDetailReaders (user ids). Every other
+	// recipient, and every consumer that cannot tell recipients apart, must
+	// use protocol.TaskMessagePayload.WithoutToolDetails().
+	ToolDetailsRestricted bool
+	ToolDetailReaders     map[string]bool
+
+	// IssueProjectKnown reports that the publisher read the project of the
+	// event's issue while handling this request, and IssueProjectID is that
+	// project ("" for an issue in no project). The realtime layer decides the
+	// private project audience from it instead of reading the issue again.
+	// Set it only from a read made for this request: a cached value can miss
+	// a move into a private project made on another replica (MUL-11337).
+	IssueProjectKnown bool
+	IssueProjectID    string
 }
 
 // Handler is a function that processes an event.

@@ -2,8 +2,10 @@ import {
   Inbox,
   MessageSquare,
   CircleUser,
+  SquarePen,
   ListTodo,
   FolderKanban,
+  Layers,
   Zap,
   Bot,
   Users,
@@ -11,6 +13,7 @@ import {
   Monitor,
   Server,
   BookOpenText,
+  Plug,
   Settings,
   File,
   FileText,
@@ -20,9 +23,9 @@ import {
   FileAudio,
   FileVideo,
   FileQuestion,
-  type LucideIcon,
-} from "lucide-react";
-import { resolveRouteIconName, type RouteIconName } from "@multica/core/paths";
+  type IconComponent,
+} from "@multica/ui/icons";
+import { resolveRouteIconName, type RouteIconName } from "@multica/core/paths/route-icons";
 
 /**
  * Icon name → component registry: the rendering half of the route icon
@@ -31,12 +34,14 @@ import { resolveRouteIconName, type RouteIconName } from "@multica/core/paths";
  * Every {@link RouteIconName} must have an entry — the `Record` type makes a
  * missing key a compile error.
  */
-export const ROUTE_ICON_COMPONENTS: Record<RouteIconName, LucideIcon> = {
+export const ROUTE_ICON_COMPONENTS: Record<RouteIconName, IconComponent> = {
   Inbox,
   MessageSquare,
   CircleUser,
+  SquarePen,
   ListTodo,
   FolderKanban,
+  Layers,
   Zap,
   Bot,
   Users,
@@ -44,6 +49,7 @@ export const ROUTE_ICON_COMPONENTS: Record<RouteIconName, LucideIcon> = {
   Monitor,
   Server,
   BookOpenText,
+  Plug,
   Settings,
   File,
   FileText,
@@ -67,6 +73,6 @@ export const ROUTE_ICON_COMPONENTS: Record<RouteIconName, LucideIcon> = {
  * The sidebar nav and the desktop tab bar both call this, which is what keeps
  * a route's icon identical in both places.
  */
-export function routeIconForPath(path: string): LucideIcon {
+export function routeIconForPath(path: string): IconComponent {
   return ROUTE_ICON_COMPONENTS[resolveRouteIconName(path)];
 }

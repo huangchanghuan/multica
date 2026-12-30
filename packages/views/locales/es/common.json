@@ -1,0 +1,117 @@
+{
+  "avatar_upload": {
+    "change": "Cambiar avatar",
+    "remove": "Quitar",
+    "select_image": "Elige un archivo de imagen.",
+    "updated": "Avatar actualizado",
+    "failed": "No se ha podido subir el avatar",
+    "upload_image": "Subir imagen",
+    "emoji_label": "Emoji",
+    "more_emojis": "Más emojis…",
+    "emoji_loading": "Cargando…",
+    "text_icon": "Icono de texto"
+  },
+  "avatar_crop": {
+    "title": "Editar avatar",
+    "zoom": "Zoom",
+    "zoom_in": "Acercar",
+    "zoom_out": "Alejar",
+    "rotate": "Rotar",
+    "reset": "Restablecer",
+    "cancel": "Cancelar",
+    "apply": "Guardar",
+    "uploading": "Subiendo…",
+    "loading": "Cargando…",
+    "load_failed": "No se ha podido cargar la imagen"
+  },
+  "text_avatar": {
+    "title": "Icono de texto",
+    "preview": "Vista previa",
+    "text_label": "Texto",
+    "text_hint": "Hasta 2 caracteres (letras, números o CJK). Los caracteres adicionales se recortan.",
+    "color_label": "Color",
+    "render_failed": "No se pudo crear el icono. Inténtalo de nuevo."
+  },
+  "color_picker": {
+    "saturation": "Saturación y brillo",
+    "hue": "Tono",
+    "hex": "Color hexadecimal",
+    "eyedropper": "Elegir un color de la pantalla",
+    "presets": "Preajustes",
+    "random": "Aleatorio"
+  },
+  "save": "Guardar",
+  "cancel": "Cancelar",
+  "delete": "Eliminar",
+  "confirm": "Confirmar",
+  "loading": "Cargando...",
+  "time": {
+    "just_now": "ahora mismo",
+    "minutes_ago": "hace {{count}} min",
+    "hours_ago": "hace {{count}} h",
+    "days_ago": "hace {{count}} d"
+  },
+  "channel_bind": {
+    "page_title": "Vincula tu cuenta de chat",
+    "loading": "Cargando...",
+    "needs_auth_description": "Inicia sesión con la cuenta de Multica que quieres vincular.",
+    "sign_in": "Iniciar sesión",
+    "workspace_label": "Espacio de trabajo",
+    "agent_label": "Agente",
+    "multica_account_label": "Cuenta de Multica",
+    "consequence": "Una vez vinculada, los mensajes que esta cuenta de chat envíe al bot se ejecutan en tu nombre.",
+    "confirm": "Vincular cuenta",
+    "retry": "Reintentar",
+    "done_title": "Cuenta vinculada",
+    "done_description": "Tu próximo mensaje al bot irá directamente al agente. Puedes cerrar esta pestaña.",
+    "error_title": "No se ha podido completar la vinculación",
+    "error_missing_token": "Al enlace le falta el token. Envía un mensaje de nuevo al bot para obtener uno nuevo.",
+    "error_expired": "Este enlace no es válido o ha caducado (los enlaces son válidos durante 15 minutos). Envía un mensaje de nuevo al bot para obtener uno nuevo.",
+    "error_already_bound": "Esta cuenta de chat ya está vinculada a otra cuenta de Multica. Desvincúlala primero en los ajustes de perfil de esa cuenta.",
+    "error_not_member": "Has iniciado sesión en una cuenta de Multica que no es miembro de este espacio de trabajo.",
+    "error_unknown": "Algo ha ido mal. Inténtalo de nuevo y, si el problema persiste, contacta con el administrador del espacio de trabajo.",
+    "platform": {
+      "feishu": "Feishu / Lark",
+      "slack": "Slack",
+      "dingtalk": "DingTalk",
+      "telegram": "Telegram",
+      "wecom": "WeCom",
+      "weixin": "WeChat"
+    }
+  },
+  "expandable_description": {
+    "expand": "Mostrar más",
+    "collapse": "Mostrar menos"
+  },
+  "not_found": {
+    "title": "Página no encontrada",
+    "description": "La página que buscas no existe o se ha movido.",
+    "back_to_multica": "Volver a Multica"
+  },
+  "navigation": {
+    "open_in_new_tab": "Abrir en una pestaña nueva",
+    "open_in_desktop": "Abrir en la aplicación de escritorio"
+  },
+  "daemon_setup": {
+    "loading": "Cargando los ajustes de conexión...",
+    "error": "No se han podido cargar los ajustes de conexión. Comprueba tu conexión. Se reintentará automáticamente.",
+    "unknown": "Este servidor no ha confirmado sus ajustes de conexión. Pide a tu administrador que actualice el servidor.",
+    "incomplete": "Los ajustes de conexión están incompletos. Pide a tu administrador que configure las URL públicas de este servidor."
+  },
+  "more_actions": "Más acciones",
+  "date_input": {
+    "placeholder": "Prueba fri, in 2 weeks, dec 25...",
+    "invalid": "Introduce una fecha como fri, in 2 weeks o dec 25."
+  },
+  "desktop_handoff": {
+    "prompt_title": "¿Abrir en la aplicación de escritorio?",
+    "prompt_body": "Ábrelo una vez y los próximos enlaces se abrirán automáticamente.",
+    "open_in_desktop": "Abrir en la aplicación de escritorio",
+    "dont_ask_again": "No volver a preguntar",
+    "opening_title": "Abriendo en la aplicación de escritorio",
+    "opening_body": "¿No pasa nada? Inténtalo de nuevo o sigue viéndolo en la web.",
+    "disable_auto_open": "No abrir automáticamente",
+    "try_again": "Reintentar",
+    "close": "Cerrar"
+  }
+}

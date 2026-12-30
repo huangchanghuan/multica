@@ -149,7 +149,16 @@ export function visibleStatusKeys(
   statusFilters: readonly string[],
   hiddenStatuses: readonly IssueStatus[],
   catalog: Pick<IssueStatusCatalog, "statuses" | "entryOf" | "isLoaded" | "isPending" | "isError">,
+  negated = false,
 ): IssueStatus[] {
+  // "Status is not X" keeps the everyday board and drops X. Exact keys need no
+  // catalog resolution, and archived columns stay hidden as without a filter.
+  if (negated && statusFilters.length > 0) {
+    const excluded = new Set<string>(statusFilters);
+    return statusColumnKeys(catalog).filter(
+      (key) => !excluded.has(key) && !hiddenStatuses.includes(key),
+    );
+  }
   const resolved = statusFilters.length > 0 ? statusFilterColumns(statusFilters, catalog) : null;
   const selected = resolved?.state === "resolved" ? resolved.columns : null;
   // Old archives may still carry issues. An explicit exact-key filter remains
@@ -157,6 +166,48 @@ export function visibleStatusKeys(
   return statusColumnKeys(catalog, selected !== null).filter((key) =>
     selected !== null ? selected.has(key) : !hiddenStatuses.includes(key),
   );
+}
+
+/**
+ * Orders status groups for vertical list surfaces in actionability-first order
+ * (MUL-11896):
+ * 1. `started` — reversed progression (closest to completion / needs decision on top)
+ * 2. `unstarted` — reversed progression (`todo` above `backlog`)
+ * 3. `done` — forward progression
+ * 4. `closed` — forward progression
+ *
+ * Horizontal surfaces (Board, Swimlane) keep left-to-right workflow order.
+ */
+export function orderStatusesForList(
+  statuses: readonly IssueStatus[],
+  categoryOf: (status: IssueStatus) => IssueStatusCategory,
+): IssueStatus[] {
+  const started: IssueStatus[] = [];
+  const unstarted: IssueStatus[] = [];
+  const done: IssueStatus[] = [];
+  const closed: IssueStatus[] = [];
+  for (const status of statuses) {
+    switch (categoryOf(status)) {
+      case "started":
+        started.push(status);
+        break;
+      case "unstarted":
+        unstarted.push(status);
+        break;
+      case "done":
+        done.push(status);
+        break;
+      case "closed":
+        closed.push(status);
+        break;
+    }
+  }
+  return [
+    ...started.reverse(),
+    ...unstarted.reverse(),
+    ...done,
+    ...closed,
+  ];
 }
 
 /**

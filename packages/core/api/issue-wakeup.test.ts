@@ -113,6 +113,15 @@ it("sends a scoped enable request without rewriting the configuration", async ()
     at: "2099-01-01T00:00:00Z",
   });
 });
+it("restores a cancelled wakeup at the revision it had", async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response("{}"));
+  vi.stubGlobal("fetch", fetcher);
+  await client.restoreIssueWakeup("issue", "wake", { revision: 2 });
+  const [url, init] = fetcher.mock.calls[0]!;
+  expect(url).toContain("/api/issues/issue/wakeups/wake/restore");
+  expect(init.method).toBe("POST");
+  expect(JSON.parse(init.body)).toEqual({ revision: 2 });
+});
 it("surfaces a stale enable refusal instead of reporting success", async () => {
   vi.stubGlobal(
     "fetch",
@@ -202,6 +211,20 @@ it("reads a member target and a pause, and drops an unknown target", async () =>
   expect(member).toMatchObject({ paused_reason: "rate", target: { type: "member", name: "Jiayuan" }, customized: true });
   expect(unknown).toMatchObject({ paused_reason: null, target: null });
 });
+it("reads when a system wakeup fires, and drops values it does not know", async () => {
+  const base = { rule: "child_done", enabled: true, instruction: "", staged: false, stage: null, total: 2, remaining: 1, waiting: ["MUL-2"], target: null, blocked: "" };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify([
+    { ...base, timing: "delivered", workspace_timing: "closed", undelivered: 2, not_started: 1, waiting_on: [{ identifier: "MUL-2", reason: "running" }, { identifier: "MUL-3", reason: "thinking" }] },
+    { ...base, timing: "someday", workspace_timing: 7, undelivered: -1, not_started: "one", waiting_on: "MUL-2" },
+  ]))));
+  const [known, unknown] = await client.listIssueSystemWakeups("issue");
+  expect(known).toMatchObject({
+    timing: "delivered", workspace_timing: "closed", undelivered: 2, not_started: 1,
+    waiting_on: [{ identifier: "MUL-2", reason: "running" }, { identifier: "MUL-3", reason: "" }],
+  });
+  expect(unknown).toMatchObject({ enabled: true, waiting: ["MUL-2"] });
+  expect([unknown?.timing, unknown?.workspace_timing, unknown?.undelivered, unknown?.not_started, unknown?.waiting_on]).toEqual(Array(5).fill(undefined));
+});
 it("reads workspace defaults and rejects a malformed list", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify([{ rule: "child_done", enabled: false, customized: 2 }]))));
   await expect(client.listWorkspaceSystemWakeups()).resolves.toEqual([
@@ -231,12 +254,14 @@ it("reads conditions, caps and pauses, and drops shapes it does not know", async
     { ...base, condition: { type: "issue_field", field: "status", value: "in_review" }, max_fires: 20, fire_count: 20, paused_reason: "max_fires" },
     { ...base, id: "w2", condition: { type: "future_kind" }, paused_reason: "someday" },
     { ...base, id: "w3", condition: { type: "other_issue", issue_id: "x", state: "done", identifier: "MUL-2" } },
+    { ...base, id: "w4", condition: { type: "other_issue", issue_id: "y", state: "blocked", identifier: "MUL-3" } },
   ];
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(rows))));
-  const [known, unknown, other] = await client.listIssueWakeups("i");
+  const [known, unknown, other, blocked] = await client.listIssueWakeups("i");
   expect(known).toMatchObject({ condition: { field: "status", value: "in_review" }, max_fires: 20, fire_count: 20, paused_reason: "max_fires" });
   expect(unknown).toMatchObject({ condition: null, paused_reason: null });
   expect(other!.condition).toEqual({ type: "other_issue", issue_id: "x", state: "done", identifier: "MUL-2" });
+  expect(blocked!.condition).toEqual({ type: "other_issue", issue_id: "y", state: "blocked", identifier: "MUL-3" });
 });
 
 it("reads system rule rows in the workspace list", async () => {

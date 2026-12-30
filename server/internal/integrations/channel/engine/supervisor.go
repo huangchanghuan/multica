@@ -319,6 +319,12 @@ type Supervisor struct {
 	wg            sync.WaitGroup
 	stopped       bool
 	stopChan      chan struct{}
+
+	// notify coalesces wake requests from Notify into Run's select loop.
+	// Buffered at 1 so a Notify racing an in-progress sweep is not lost: the
+	// pending value guarantees at least one more sweep runs after the current
+	// one finishes, instead of blocking the caller.
+	notify chan struct{}
 }
 
 // supervisorEntry is the per-installation state the Supervisor holds on
@@ -366,6 +372,7 @@ func NewSupervisor(store InstallationStore, leaseStore LeaseStore, registry *cha
 		contendedSince: make(map[string]time.Time),
 		renewalErrors:  make(map[string]struct{}),
 		stopChan:       make(chan struct{}),
+		notify:         make(chan struct{}, 1),
 	}
 }
 
@@ -394,7 +401,23 @@ func (s *Supervisor) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			s.sweep(ctx)
+		case <-s.notify:
+			s.sweep(ctx)
 		}
+	}
+}
+
+// Notify wakes the Run loop for an immediate sweep, ahead of the next
+// PollInterval tick (30s by default). It never blocks and is safe to call
+// concurrently: a wake already queued coalesces with this one, since one sweep
+// picks up whatever prompted every Notify since the last sweep ran.
+//
+// The scan-code install uses it so a bot that was just created connects now rather
+// than up to a poll interval after the admin was told it succeeded.
+func (s *Supervisor) Notify() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
 	}
 }
 
@@ -694,14 +717,18 @@ func (s *Supervisor) supervise(ctx context.Context, inst Installation, id string
 			Handler: s.handler,
 		})
 		if err != nil {
-			log.Error("channel engine: build channel failed", "error", err)
+			// Build only decodes the row's config and opens its sealed
+			// credentials (see channel.Factory), so retrying the same row
+			// fails the same way, e.g. a secret sealed under a key this
+			// process does not hold. Log once, give the lease back so a
+			// replica that can build it may take over, and park until the
+			// row's fingerprint changes (re-install restarts this
+			// supervisor), the row is revoked, or the process stops.
+			log.Error("channel engine: build channel failed; installation stays offline until it is reconnected", "error", err)
 			s.releaseLease(inst.ID, leaseTok)
 			s.adjustActiveOwners(-1)
-			if sleep(ctx, backoff) {
-				return
-			}
-			backoff = nextBackoff(backoff, s.cfg.MaxBackoff)
-			continue
+			<-ctx.Done()
+			return
 		}
 
 		runCtx, runCancel := context.WithCancel(ctx)

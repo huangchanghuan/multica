@@ -52,14 +52,27 @@ actual charges. This correction applies to new runs, not historical usage rows.
 limited to its owner or a workspace owner/admin; the original initiator may keep
 polling that specific in-flight request if their admin role changes.
 
-`runtime delete` removes a runtime registration; if active agents are still
-bound, it refuses unless the user explicitly passes `--cascade`, which unbinds
-those agents and cancels their queued/running tasks before deleting the runtime.
+`runtime delete` removes a runtime registration. When the runtime does not
+belong to an existing custom runtime profile, it refuses while active agents
+are bound unless the user explicitly passes `--cascade`, which unbinds those
+agents and cancels their queued/running tasks before deleting the runtime.
 Unbinding keeps the agents and everything they own — instructions, skills,
 chats, labels, channel installations, autopilots and task history — and only
 clears the agent's runtime binding; an unbound agent cannot run until it is
 bound again (`multica agent update <id> --runtime-id <runtime-id>`), and every
 trigger path refuses it with `agent_runtime_required`.
+
+Only a human workspace owner or admin can retire an instance of an existing
+custom runtime profile. It must be offline with no active agents or unfinished
+runs. Omit `--cascade`. Retiring that single instance keeps the profile and its
+other instances, and keeps unfinished Agent Builder conversations on it for
+their creators to move to another runtime.
+
+For a legacy profile with no machine selected, the profile creator's instance
+cannot be retired this way. Edit the profile to choose the machine that should
+keep it: saving removes copies on other machines and deletes their unfinished
+Agent Builder conversations, so creators should move those conversations to
+another runtime first.
 
 `repo checkout` creates a dedicated branch in the task working directory. Most
 runtimes use a linked worktree; Linux and Windows Codex use task-local Git
@@ -178,7 +191,7 @@ checkout.
 ## Qoder Cloud Agents bridge (PoC)
 
 A server-hosted `qoder-runtime` service can register the `qoder_cloud` provider.
-Bind a Multica agent to the runtime and set its `runtime_config.qoder_agent_id` to the selected QCA Agent ID. The Web/Desktop agent creation form and runtime configuration tab provide a name-based QCA Agent picker.
+Bind a Multica agent to the runtime and set its `runtime_config.qoder_agent_id` to the ID of the selected agent in Qoder Cloud Agents. The Web/Desktop agent creation form and runtime configuration tab provide a name-based agent picker.
 The bridge executes issue runs through Qoder's managed session API; it does not
 run a local coding-agent CLI. Model, tools, skills and credentials are configured
 on Qoder. Local-directory resources and Multica execution overrides are rejected.
@@ -206,7 +219,7 @@ append-only behavior. The Qoder bridge uses its remote event IDs as these keys.
 
 Qoder Cloud bridge repository runs require `github_token_files` in its private JSON configuration, mapping each GitHub repository URL to a 0600 token file. Credentials are injected only into session creation requests, never into prompts or recovery state. Managed connections also support repository credential configuration in the runtime dialog.
 
-Workspace admins may also configure one managed QCA connection in **Runtimes →
+Workspace admins may also configure one managed Qoder Cloud Agents connection in **Runtimes →
 Add → Cloud services → Qoder Cloud Agents** (web and desktop). The server prerequisite is
 `MULTICA_VCS_SECRET_KEY`. The server
 supervises the bridge, encrypts credentials in the database, and supports idle
@@ -220,7 +233,7 @@ credential plaintext is returned. Blank secrets retain saved values; an empty
 `active_runs` and `queued_runs`.
 
 
-Managed runtimes store the QCA PAT and selected environment. Entering a PAT loads
+Managed runtimes store a Qoder personal access token (PAT) and the selected environment. Entering a PAT loads
 available environments automatically; a single environment is selected by default.
 `POST .../qoder/environments` lists environments using an entered or saved PAT
 (admin-only). `GET .../qoder/agents` lists names and IDs using the saved PAT for
@@ -229,5 +242,5 @@ own `runtime_config.qoder_agent_id`; each run uses that association and the
 shared runtime's environment. An optional `runtime_config.repository`
 (`{"url": "https://github.com/owner/repo", "ref": "main"}`) is mounted when the
 issue's project binds no repository; the workspace's only repository is the last
-fallback when the connection holds its credential. QCA model/tool/skill
+fallback when the connection holds its credential. Qoder Cloud Agents model/tool/skill
 management remains in Qoder.

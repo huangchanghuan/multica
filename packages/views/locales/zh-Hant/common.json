@@ -1,0 +1,117 @@
+{
+  "daemon_setup": {
+    "loading": "正在載入連線設定...",
+    "error": "無法載入連線設定。請檢查網路，系統會自動重試。",
+    "unknown": "伺服器尚未確認連線設定。請聯絡管理員更新伺服器。",
+    "incomplete": "連線設定不完整。請聯絡管理員設定此服務的公開存取網址。"
+  },
+  "avatar_upload": {
+    "change": "更換頭像",
+    "remove": "移除",
+    "select_image": "請選擇一張圖片檔案。",
+    "updated": "頭像已更新",
+    "failed": "頭像上傳失敗",
+    "upload_image": "上傳圖片",
+    "emoji_label": "表情",
+    "more_emojis": "更多表情…",
+    "emoji_loading": "載入中…",
+    "text_icon": "文字圖示"
+  },
+  "avatar_crop": {
+    "title": "編輯頭像",
+    "zoom": "縮放",
+    "zoom_in": "放大",
+    "zoom_out": "縮小",
+    "rotate": "旋轉",
+    "reset": "重置",
+    "cancel": "取消",
+    "apply": "儲存",
+    "uploading": "上傳中…",
+    "loading": "載入中…",
+    "load_failed": "圖片載入失敗"
+  },
+  "text_avatar": {
+    "title": "文字圖示",
+    "preview": "預覽",
+    "text_label": "文字",
+    "text_hint": "最多 2 個字元（支援字母、數字或中日韓文字），超出部分將自動截斷。",
+    "color_label": "顏色",
+    "render_failed": "圖示產生失敗，請重試。"
+  },
+  "color_picker": {
+    "saturation": "飽和度與明度",
+    "hue": "色相",
+    "hex": "十六進位制顏色",
+    "eyedropper": "從螢幕取色",
+    "presets": "預設顏色",
+    "random": "隨機"
+  },
+  "save": "儲存",
+  "cancel": "取消",
+  "delete": "刪除",
+  "confirm": "確認",
+  "more_actions": "更多操作",
+  "loading": "載入中...",
+  "time": {
+    "just_now": "剛剛",
+    "minutes_ago": "{{count}} 分鐘前",
+    "hours_ago": "{{count}} 小時前",
+    "days_ago": "{{count}} 天前"
+  },
+  "channel_bind": {
+    "page_title": "綁定聊天帳號",
+    "loading": "載入中...",
+    "needs_auth_description": "請登入要綁定的 Multica 帳號。",
+    "sign_in": "登入",
+    "workspace_label": "工作區",
+    "agent_label": "AI 代理",
+    "multica_account_label": "Multica 帳號",
+    "consequence": "綁定後，這個聊天帳號傳給機器人的訊息會以你的身分執行。",
+    "confirm": "綁定帳號",
+    "retry": "重試",
+    "done_title": "綁定成功",
+    "done_description": "下次傳送給機器人的訊息會直接送達對應的 AI 代理。你可以關閉此頁面。",
+    "error_title": "綁定未完成",
+    "error_missing_token": "連結缺少 token。請再傳一則訊息給機器人以取得新連結。",
+    "error_expired": "連結無效或已過期（有效期 15 分鐘）。請再傳一則訊息給機器人以取得新連結。",
+    "error_already_bound": "此聊天帳號已綁定到其他 Multica 帳號，請先在那個帳號的個人資料設定中解除綁定。",
+    "error_not_member": "目前登入的 Multica 帳號不是該工作區的成員。",
+    "error_unknown": "出了點問題。請重試；若問題持續，請聯絡工作區管理員。",
+    "platform": {
+      "feishu": "飛書 / Lark",
+      "slack": "Slack",
+      "dingtalk": "釘釘",
+      "telegram": "Telegram",
+      "wecom": "企業微信",
+      "weixin": "微信"
+    }
+  },
+  "expandable_description": {
+    "expand": "檢視詳情",
+    "collapse": "收起"
+  },
+  "not_found": {
+    "title": "頁面未找到",
+    "description": "你要查詢的頁面不存在或已被移動。",
+    "back_to_multica": "返回 Multica"
+  },
+  "navigation": {
+    "open_in_new_tab": "在新標籤頁開啟",
+    "open_in_desktop": "在桌面版開啟"
+  },
+  "date_input": {
+    "placeholder": "試試 fri、下週五、12月25日...",
+    "invalid": "請輸入有效日期，例如 fri、下週五或 12月25日。"
+  },
+  "desktop_handoff": {
+    "prompt_title": "在桌面版開啟？",
+    "prompt_body": "開啟一次後，以後會自動跳轉",
+    "open_in_desktop": "在桌面版開啟",
+    "dont_ask_again": "不再提示",
+    "opening_title": "正在用桌面版開啟",
+    "opening_body": "沒反應？再試一次，或直接在網頁裡看。",
+    "disable_auto_open": "不再自動開啟",
+    "try_again": "再試一次",
+    "close": "關閉"
+  }
+}

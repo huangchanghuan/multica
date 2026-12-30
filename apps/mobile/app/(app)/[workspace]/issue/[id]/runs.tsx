@@ -9,7 +9,8 @@
  * the legacy `useRunsSheetStore` is gone since the route system is the
  * single source of truth for what's open.
  *
- * Past-row tap is a no-op in v1 — transcript drilldown is deferred.
+ * Past rows push a task-id-addressed execution-record screen. Keeping the
+ * identifier in the route makes deep links and cache misses deterministic.
  */
 import { useMemo } from "react";
 import { ScrollView, View } from "react-native";
@@ -74,7 +75,7 @@ export default function IssueRunsRoute() {
           {t("runs.title")}
         </Text>
       </View>
-      <ScrollView showsVerticalScrollIndicator={false}>
+      <ScrollView>
         <View className="px-4 gap-3 pb-4">
           {active.length > 0 ? (
             <Section title={t("runs.active")}>

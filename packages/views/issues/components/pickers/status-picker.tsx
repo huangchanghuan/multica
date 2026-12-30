@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { CircleEqual, CornerDownRight } from "lucide-react";
+import { CircleEqual, CornerDownRight } from "@multica/ui/icons";
 import type { IssueStatus, UpdateIssueRequest } from "@multica/core/types";
 import { STATUS_CONFIG } from "@multica/core/issues/config";
 import { useIssueStatuses } from "@multica/core/issue-statuses/hooks";
@@ -29,6 +29,7 @@ export function StatusPicker({
   open: controlledOpen,
   onOpenChange: controlledOnOpenChange,
   align,
+  side,
   onMarkDuplicate,
   isDuplicate,
   projectId,
@@ -42,7 +43,10 @@ export function StatusPicker({
    * status.
    */
   status: IssueStatus | null;
-  onUpdate: (updates: Partial<UpdateIssueRequest>) => void;
+  onUpdate: (
+    updates: Partial<UpdateIssueRequest>,
+    options?: { skipRunConfirm?: boolean },
+  ) => void;
   trigger?: React.ReactNode;
   triggerRender?: React.ReactElement;
   /** Hover tooltip naming the property; hidden while the picker is open. */
@@ -50,6 +54,7 @@ export function StatusPicker({
   open?: boolean;
   onOpenChange?: (v: boolean) => void;
   align?: "start" | "center" | "end";
+  side?: React.ComponentProps<typeof PropertyPicker>["side"];
   /**
    * Adds the "Mark as duplicate" action. It is an action, not a status: it
    * opens a picker for the original and only writes once one is chosen. Pass
@@ -62,8 +67,8 @@ export function StatusPicker({
    * The issue's project. When it uses a workflow, only that workflow's steps
    * are offered, in workflow order, each naming who entering it hands the
    * issue to. (MUL-7420) `null` is an issue outside any project: it offers
-   * the Default workflow's statuses, and search still reaches every status.
-   * (MUL-8121) Omit (`undefined`) when the surface spans projects.
+   * only the Default workflow's statuses, search included. (MUL-8121,
+   * MUL-8250) Omit (`undefined`) when the surface spans projects.
    */
   projectId?: string | null;
   /**
@@ -87,7 +92,7 @@ export function StatusPicker({
   // detail, table, board batch toolbar, create-issue modal), so the provider
   // is guaranteed here.
   const wsId = useWorkspaceId();
-  const { categoryOf, colorOf, iconOf } = useIssueStatuses(wsId);
+  const { categoryOf, colorOf, iconOf, isParked } = useIssueStatuses(wsId);
   const labelOf = useStatusLabel(wsId);
 
   // The project workflow's steps, or the catalog in canonical category order
@@ -97,7 +102,6 @@ export function StatusPicker({
     workflow,
     project,
     defaultScope,
-    catalog,
   } = useIssueStatusOptions(wsId, projectId, status);
   const allOptions = useMemo(
     () => (allowedStatuses ? projectOptions.filter((o) => allowedStatuses.has(o.key)) : projectOptions),
@@ -107,11 +111,8 @@ export function StatusPicker({
   const options = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return allOptions;
-    // Outside a project only the list is narrowed to Default, not what the
-    // issue may take: search reaches every status. (MUL-8121)
-    const pool = defaultScope ? catalog : allOptions;
-    return pool.filter((o) => o.label.toLowerCase().includes(q));
-  }, [allOptions, catalog, defaultScope, query]);
+    return allOptions.filter((o) => o.label.toLowerCase().includes(q));
+  }, [allOptions, query]);
 
   const searchable = !!workflow || !!defaultScope || allOptions.length > SEARCH_THRESHOLD;
   const [pendingStatus, setPendingStatus] = useState<IssueStatus | null>(null);
@@ -145,26 +146,14 @@ export function StatusPicker({
         if (!v) setQuery("");
         setOpen(v);
       }}
-      width={workflow || defaultScope ? "w-60" : "w-52"}
+      width={workflow ? "w-60" : "w-52"}
       align={align}
+      side={side}
       triggerRender={triggerRender}
       tooltip={tooltip}
       searchable={searchable}
       searchPlaceholder={t(($) => $.filters.search_status)}
       onSearchChange={setQuery}
-      header={
-        workflow ? (
-          <div className="truncate px-2 pb-1 pt-1.5 text-caption text-muted-foreground">
-            {project
-              ? t(($) => $.workflows.picker.header, { workflow: workflow.name, project: project.title })
-              : workflow.name}
-          </div>
-        ) : defaultScope ? (
-          <div className="truncate px-2 pb-1 pt-1.5 text-caption text-muted-foreground">
-            {t(($) => $.workflows.picker.header_no_project, { workflow: defaultScope.name })}
-          </div>
-        ) : undefined
-      }
       footer={markDuplicate ?? undefined}
       trigger={
         customTrigger ??
@@ -176,50 +165,76 @@ export function StatusPicker({
               color={colorOf(status)}
               icon={iconOf(status)}
               className="h-3.5 w-3.5 shrink-0"
+              animateChange
             />
             <span className="truncate">{labelOf(status)}</span>
           </>
         ) : null)
       }
     >
-      {options.map((option) => (
-        <PickerItem
-          key={option.key}
-          selected={option.key === status}
-          hoverClassName={STATUS_CONFIG[option.category].hoverBg}
-          onClick={() => {
-            setOpen(false);
-            setQuery("");
-            if (workflow && issue && option.key !== status && stepHandsOff(workflowStep(workflow, option.key))) {
-              setPendingStatus(option.key);
-              return;
-            }
-            onUpdate({ status: option.key });
-          }}
-        >
-          <StatusIcon
-            status={option.key}
-            category={option.category}
-            color={option.color}
-            icon={option.icon}
-            className="h-3.5 w-3.5"
-          />
-          <span className="min-w-12 truncate">{option.label}</span>
-          {workflow && option.key !== status && (
-            <StepHandoffHint step={workflowStep(workflow, option.key)} project={project} />
-          )}
-        </PickerItem>
-      ))}
+      {options.map((option) => {
+        const step = workflow ? workflowStep(workflow, option.key) : undefined;
+        const showsHandoff = Boolean(workflow && option.key !== status && stepHandsOff(step));
+        const parkedOption = isParked(option.key);
+        return (
+          <PickerItem
+            key={option.key}
+            selected={option.key === status}
+            hoverClassName={STATUS_CONFIG[option.category].hoverBg}
+            onClick={() => {
+              setOpen(false);
+              setQuery("");
+              if (workflow && issue && option.key !== status && stepHandsOff(step)) {
+                setPendingStatus(option.key);
+                return;
+              }
+              onUpdate({ status: option.key });
+            }}
+          >
+            <StatusIcon
+              status={option.key}
+              category={option.category}
+              color={option.color}
+              icon={option.icon}
+              className="h-3.5 w-3.5"
+            />
+            <span className="min-w-12 truncate">{option.label}</span>
+            {workflow && option.key !== status && (
+              <StepHandoffHint step={step} project={project} />
+            )}
+            {!showsHandoff && parkedOption && (
+              <span className="ml-auto shrink-0 pl-2 text-micro text-muted-foreground">
+                {t(($) => $.parked_status.picker_hint)}
+              </span>
+            )}
+          </PickerItem>
+        );
+      })}
     </PropertyPicker>
     {workflow && issue && (
       <WorkflowHandoffConfirmDialog
         issue={pendingStatus ? issue : null}
         toStatus={pendingStatus ?? ""}
+        allowSuppressRun
         onCancel={() => setPendingStatus(null)}
-        onConfirm={({ stopPreviousRuns }) => {
+        onNoHandoff={() => {
           const next = pendingStatus;
           setPendingStatus(null);
-          if (next) onUpdate({ status: next, ...(stopPreviousRuns ? { stop_previous_assignee_runs: true } : {}) });
+          if (next) onUpdate({ status: next });
+        }}
+        onConfirm={({ stopPreviousRuns, suppressRun }) => {
+          const next = pendingStatus;
+          setPendingStatus(null);
+          if (next) {
+            onUpdate(
+              {
+                status: next,
+                ...(stopPreviousRuns ? { stop_previous_assignee_runs: true } : {}),
+                ...(suppressRun ? { suppress_run: true } : {}),
+              },
+              { skipRunConfirm: true },
+            );
+          }
         }}
       />
     )}

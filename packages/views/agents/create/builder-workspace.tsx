@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Skeleton } from "@multica/ui/components/ui/skeleton";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useDefaultLayout } from "react-resizable-panels";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -13,11 +13,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@multica/ui/components/ui/alert-dialog";
-import {
-  ResizableHandle,
-  ResizablePanel,
-  ResizablePanelGroup,
-} from "@multica/ui/components/ui/resizable";
+import { BuilderWorkspaceLayout } from "./builder-workspace-layout";
 import {
   applyDraftRuntimeChange,
   decodeBuilderInput,
@@ -76,9 +72,6 @@ export function BuilderWorkspace({
   onRuntimeLabel: (label: string | null) => void;
 }) {
   const { t } = useT("agents");
-  const { defaultLayout, onLayoutChanged } = useDefaultLayout({
-    id: "multica_agent_builder_layout",
-  });
 
   // Resuming: the conversation already runs somewhere, and only the server
   // knows where. Until it answers, the form seeds no runtime at all — falling
@@ -225,7 +218,7 @@ export function BuilderWorkspace({
     setDraft(next);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     // Gated on the restore: merging a reply into the form before the stored
     // configuration lands would be overwritten a tick later, and the merge
     // would have been computed against an empty draft.
@@ -280,9 +273,10 @@ export function BuilderWorkspace({
   // cannot display a binding the server never committed.
   const runtimeResolved = sessionSettled && (session !== undefined || fallbackRuntimeId.length > 0);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!restored || form.runtimesLoading) return;
     onRuntimeLabel(selectedRuntime ? runtimeDisplayLabel(selectedRuntime) : null);
-  }, [onRuntimeLabel, selectedRuntime]);
+  }, [onRuntimeLabel, selectedRuntime, restored, form.runtimesLoading]);
 
   const handleRuntimeSelect = async (runtimeId: string) => {
     if (!runtimeResolved) return;
@@ -322,18 +316,8 @@ export function BuilderWorkspace({
 
   return (
     <>
-      {/* The group lives here, not on the route, so its two panels are its
-          only children — the same shape the chat page uses. A group whose
-          children alternate between one and two panels (setup vs conversation)
-          cannot keep a single persisted layout straight, and a panel arriving
-          through a child component's fragment is not a child it can measure. */}
-      <ResizablePanelGroup
-        orientation="horizontal"
-        className="min-h-0 flex-1"
-        defaultLayout={defaultLayout}
-        onLayoutChanged={onLayoutChanged}
-      >
-        <ResizablePanel id="conversation" minSize="30%">
+      <BuilderWorkspaceLayout
+        conversation={
           <BuilderConversation
             sessionId={sessionId}
             messages={displayMessages}
@@ -356,15 +340,9 @@ export function BuilderWorkspace({
                 : undefined
             }
           />
-        </ResizablePanel>
-        <ResizableHandle />
-        <ResizablePanel
-          id="config"
-          defaultSize={420}
-          minSize={340}
-          groupResizeBehavior="preserve-pixel-size"
-        >
-          <div className="flex h-full min-h-0 flex-col border-l bg-muted/10">
+        }
+        configuration={
+          <div className="flex h-full min-h-0 flex-col bg-muted/10">
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="mx-auto max-w-2xl px-5 py-6">
                 <div className="mb-6">
@@ -377,45 +355,49 @@ export function BuilderWorkspace({
                     </p>
                   )}
                 </div>
-                <AgentConfigurationPanel
-                  compact
-                  draft={draft}
-                  onChange={handleDraftChange}
-                  onAutomaticChange={setDraft}
-                  runtimes={form.runtimes}
-                  runtimesLoading={form.runtimesLoading}
-                  members={form.members}
-                  currentUserId={form.currentUserId}
-                  nameError={submit.nameError}
-                  onNameChange={(name) => {
-                    submit.clearNameError();
-                    acknowledgeInvalidDraft();
-                    setDraft((current) => ({ ...current, name }));
-                  }}
-                  onRuntimeSelect={(runtimeId) => {
-                    void handleRuntimeSelect(runtimeId);
-                  }}
-                  runtimeSwitchPending={builder.pending}
-                  // Also locked while the carrier's runtime is unknown, so the
-                  // picker cannot offer a switch it would refuse to perform.
-                  runtimeSwitchInFlight={
-                    builder.switchingRuntime || !runtimeResolved
-                  }
-                />
+                {!restored ? <Skeleton className="h-36 w-full rounded-lg" /> : (
+                  <AgentConfigurationPanel
+                    compact
+                    draft={draft}
+                    onChange={handleDraftChange}
+                    onAutomaticChange={setDraft}
+                    runtimes={form.runtimes}
+                    runtimesLoading={form.runtimesLoading}
+                    members={form.members}
+                    currentUserId={form.currentUserId}
+                    nameError={submit.nameError}
+                    onNameChange={(name) => {
+                      submit.clearNameError();
+                      acknowledgeInvalidDraft();
+                      setDraft((current) => ({ ...current, name }));
+                    }}
+                    onRuntimeSelect={(runtimeId) => {
+                      void handleRuntimeSelect(runtimeId);
+                    }}
+                    runtimeSwitchPending={builder.pending}
+                    // Also locked while the carrier's runtime is unknown, so the
+                    // picker cannot offer a switch it would refuse to perform.
+                    runtimeSwitchInFlight={
+                      builder.switchingRuntime || !runtimeResolved
+                    }
+                  />
+                )}
               </div>
             </div>
-            <CreateAgentFooter
-              canCreate={canCreate}
-              creating={submit.creating}
-              squad={!!squadId}
-              error={submit.formError}
-              onCreate={() => void submit.create()}
-              onDiscard={() => setConfirmingDiscard(true)}
-              discarding={builder.closing}
-            />
           </div>
-        </ResizablePanel>
-      </ResizablePanelGroup>
+        }
+        footer={
+          <CreateAgentFooter
+            canCreate={canCreate}
+            creating={submit.creating}
+            squad={!!squadId}
+            error={submit.formError}
+            onCreate={() => void submit.create()}
+            onDiscard={() => setConfirmingDiscard(true)}
+            discarding={builder.closing}
+          />
+        }
+      />
 
       <AlertDialog
         open={confirmingDiscard}

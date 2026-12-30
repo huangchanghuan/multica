@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -116,6 +117,9 @@ func TestDaemonProfileLockExcludesSecondProcessHandle(t *testing.T) {
 func TestWaitForDaemonProfileReleaseAllowsSuccessorAfterLongShutdown(t *testing.T) {
 	const profile = "shutdown-lock-test"
 	mkProfiles(t, profile)
+	lockWait := daemonProfileLockWait
+	daemonProfileLockWait = 200 * time.Millisecond
+	t.Cleanup(func() { daemonProfileLockWait = lockWait })
 	lockPath := filepath.Join(daemonDirForProfile(profile), "daemon.lock")
 	releasePath := filepath.Join(t.TempDir(), "release")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -136,7 +140,8 @@ func TestWaitForDaemonProfileReleaseAllowsSuccessorAfterLongShutdown(t *testing.
 	}
 	releaseErr := make(chan error, 1)
 	go func() {
-		time.Sleep(6 * time.Second)
+		// Hold the lock well past a successor's own lock wait.
+		time.Sleep(daemonProfileLockWait + 300*time.Millisecond)
 		releaseErr <- os.WriteFile(releasePath, nil, 0o600)
 	}()
 
@@ -152,7 +157,7 @@ func TestWaitForDaemonProfileReleaseAllowsSuccessorAfterLongShutdown(t *testing.
 	if waitErr != nil {
 		t.Fatal(waitErr)
 	}
-	if elapsed < 5*time.Second {
+	if elapsed < daemonProfileLockWait {
 		t.Fatalf("lock wait ended after %s while the previous daemon was still exiting", elapsed)
 	}
 	successor, err := acquireDaemonProfileLock(profile, false)
@@ -179,6 +184,30 @@ func TestDaemonProfileLockHolderProcess(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(releasePath); err == nil {
+			if path := os.Getenv("MULTICA_TEST_DAEMON_STOP_RESULT"); path != "" {
+				outcome, _ := os.ReadFile(releasePath + ".outcome")
+				result := daemonShutdownResult{PID: os.Getpid(), CleanupConfirmed: true}
+				switch string(outcome) {
+				case "missing":
+					return
+				case "malformed":
+					if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return
+				case "unconfirmed":
+					result.CleanupConfirmed = false
+				case "stale":
+					result.PID++
+				}
+				data, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

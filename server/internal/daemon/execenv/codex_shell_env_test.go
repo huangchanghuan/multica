@@ -50,10 +50,12 @@ func TestCodexShellEnvAllowlistUsesExactTaskAndSafeInheritedNames(t *testing.T) 
 		"MULTICA_SERVER_URL=https://wrong.example",
 	}
 	explicit := map[string]string{
-		"MULTICA_TOKEN":      "mat_task",
-		"MULTICA_SERVER_URL": "https://task.example",
-		"CUSTOM_FLAG":        "enabled",
-		"ANTHROPIC_API_KEY":  "agent-secret",
+		"MULTICA_TOKEN": "mat_task",
+		"MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_TYPE": "agent",
+		"MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_ID":   "282bdf4e-b502-4ca9-8fae-0c842f973e63",
+		"MULTICA_SERVER_URL":                         "https://task.example",
+		"CUSTOM_FLAG":                                "enabled",
+		"ANTHROPIC_API_KEY":                          "agent-secret",
 	}
 	authorizedExplicit := []string{"ANTHROPIC_API_KEY"}
 
@@ -66,6 +68,8 @@ func TestCodexShellEnvAllowlistUsesExactTaskAndSafeInheritedNames(t *testing.T) 
 		"HTTPS_PROXY",
 		"LANG",
 		"LOCALAPPDATA",
+		"MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_ID",
+		"MULTICA_QUICK_CREATE_DEFAULT_ASSIGNEE_TYPE",
 		"MULTICA_SERVER_URL",
 		"MULTICA_TOKEN",
 		"PATH",
@@ -111,6 +115,22 @@ func TestCodexShellEnvAllowlistOnlyAuthorizesExplicitCustomSecrets(t *testing.T)
 		"x_secret",
 		"Y_KEY",
 	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("CodexShellEnvAllowlist() = %#v, want %#v", got, want)
+	}
+}
+
+// git refuses to run when GIT_CONFIG_COUNT names an entry whose KEY is missing,
+// so the shell must receive the whole set or none of it.
+func TestCodexShellEnvAllowlistKeepsGitExcludesComplete(t *testing.T) {
+	t.Parallel()
+
+	agentEnv := map[string]string{"GIT_CONFIG_COUNT": "0"}
+	if err := ExcludeRuntimeFilesFromGit(agentEnv, t.TempDir(), t.TempDir(), "/CLAUDE.md"); err != nil {
+		t.Fatal(err)
+	}
+	got := CodexShellEnvAllowlist(nil, agentEnv, nil)
+	want := []string{"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("CodexShellEnvAllowlist() = %#v, want %#v", got, want)
 	}

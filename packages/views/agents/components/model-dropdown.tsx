@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Cpu, Loader2, Plus, Check, Info } from "lucide-react";
+import { ChevronDown, Cpu, Loader2, Plus, Check, Info } from "@multica/ui/icons";
 import {
   refreshRuntimeModels,
   runtimeModelsOptions,
@@ -34,6 +34,7 @@ import { ModelSearchHeader } from "./model-search-header";
 // needs when their runtime could not enumerate anything (MUL-6606).
 export function ModelDropdown({
   runtimeId,
+  workspaceSlug,
   runtimeOnline,
   value,
   onChange,
@@ -41,6 +42,8 @@ export function ModelDropdown({
   disabled,
 }: {
   runtimeId: string | null;
+  /** Target workspace when rendered before a workspace route is active. */
+  workspaceSlug?: string;
   runtimeOnline: boolean;
   value: string;
   onChange: (value: string) => void;
@@ -54,7 +57,7 @@ export function ModelDropdown({
   const [search, setSearch] = useState("");
 
   const modelsQuery = useQuery(
-    runtimeModelsOptions(runtimeOnline ? runtimeId : null),
+    runtimeModelsOptions(runtimeOnline ? runtimeId : null, workspaceSlug),
   );
 
   const supported = modelsQuery.data?.supported ?? true;
@@ -116,7 +119,7 @@ export function ModelDropdown({
 
   const refresh = () => {
     if (!runtimeId || !runtimeOnline) return;
-    void refreshRuntimeModels(queryClient, runtimeId).catch(() => {
+    void refreshRuntimeModels(queryClient, runtimeId, workspaceSlug).catch(() => {
       // React Query owns the error state rendered below. Swallow the returned
       // promise rejection so a failed manual refresh is not also unhandled.
     });
@@ -136,7 +139,7 @@ export function ModelDropdown({
         <div className="flex h-6 items-center">
           <Label className="text-caption text-muted-foreground">{t(($) => $.model_dropdown.label)}</Label>
         </div>
-        <div className="mt-1.5 flex items-start gap-2 rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2.5 text-body text-muted-foreground">
+        <div className="mt-1.5 flex items-start gap-2 rounded-lg border border-dashed border-border bg-muted/30 p-3 text-body text-muted-foreground">
           <Info className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0">
             <div>{t(($) => $.model_dropdown.managed_by_runtime_title)}</div>
@@ -165,7 +168,7 @@ export function ModelDropdown({
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger
           disabled={disabled}
-          className="flex w-full min-w-0 items-center gap-3 rounded-lg border border-border bg-background px-3 py-2.5 mt-1.5 text-left text-body transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
+          className="flex w-full min-w-0 items-center gap-3 rounded-lg border border-border bg-background p-3 mt-1.5 text-left text-body transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
         >
           <Cpu className="h-4 w-4 shrink-0 text-muted-foreground" />
           <div className="min-w-0 flex-1">
@@ -173,7 +176,7 @@ export function ModelDropdown({
                 two pickers sit side-by-side; inline-in-flex vs block-line-
                 box height calc would otherwise leave them ~1px misaligned. */}
             <div className="flex items-center gap-2">
-              <span className="truncate font-medium">{triggerLabel}</span>
+              <span className="min-w-0 truncate font-medium">{triggerLabel}</span>
             </div>
             {value && (
               <div className="truncate text-caption text-muted-foreground">
@@ -201,7 +204,7 @@ export function ModelDropdown({
           <div className="max-h-72 overflow-y-auto p-1">
             {modelsQuery.isLoading && (
               <div className="flex items-center gap-2 px-3 py-6 text-body text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                 {t(($) => $.pickers.model_discovering)}
               </div>
             )}
@@ -289,7 +292,7 @@ export function ModelDropdown({
                 className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left text-body text-primary transition-colors hover:bg-accent/50"
               >
                 <Plus className="h-4 w-4 shrink-0" />
-                <span className="truncate">
+                <span className="min-w-0 truncate">
                   {t(($) => $.pickers.model_custom_use, { value: trimmedSearch })}
                 </span>
               </button>

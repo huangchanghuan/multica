@@ -9,8 +9,7 @@
  *   - projectKeys.detail(wsId,id) → `Project`       (replace fully)
  *   - projectKeys.resources(...)  → `ProjectResource[]` (append / filter)
  *
- * No realtime-driven `project:*` updaters exist on web yet (see
- * apps/mobile/CLAUDE.md realtime section) so mobile mirrors the design
+ * No realtime-driven `project:*` updaters exist on web yet, so mobile owns its
  * — mobile-owned ws-updaters live in `data/realtime/project-ws-updaters.ts`
  * and are invoked by `use-projects-realtime.ts` + `use-project-realtime.ts`.
  */
@@ -23,6 +22,7 @@ import type {
   UpdateProjectRequest,
 } from "@multica/core/types";
 import { api } from "@/data/api";
+import { chatKeys } from "@/data/queries/chat";
 import { projectKeys } from "@/data/queries/projects";
 import { useWorkspaceStore } from "@/data/workspace-store";
 
@@ -86,7 +86,7 @@ export function useUpdateProject(projectId: string) {
         qc.setQueryData(ctx.listKey, ctx.prevList);
       }
     },
-    onSuccess: (server) => {
+    onSuccess: (server, patch) => {
       // Server response is authoritative — replace the optimistic merge
       // so any server-side normalisation (e.g. trimmed title) wins.
       qc.setQueryData<Project>(projectKeys.detail(wsId, projectId), server);
@@ -95,6 +95,14 @@ export function useUpdateProject(projectId: string) {
           ? old.map((p) => (p.id === projectId ? server : p))
           : old,
       );
+      if (patch.lead_agent_id !== undefined && server.chat_session_id) {
+        void qc.invalidateQueries({
+          queryKey: chatKeys.pendingTask(server.chat_session_id),
+        });
+        void qc.invalidateQueries({
+          queryKey: chatKeys.messages(server.chat_session_id),
+        });
+      }
     },
   });
 }
@@ -169,22 +177,13 @@ export function useDeleteProjectResource(projectId: string) {
   return useMutation({
     mutationKey: ["deleteProjectResource", projectId] as const,
     mutationFn: (resourceId: string) =>
-      api.deleteProjectResource(projectId, resourceId).then(() => resourceId),
-    onMutate: async (resourceId) => {
+      api.deleteProjectResource(projectId, resourceId),
+    onSuccess: async (_data, resourceId) => {
       const key = projectKeys.resources(wsId, projectId);
       await qc.cancelQueries({ queryKey: key });
-      const prev = qc.getQueryData<ProjectResource[]>(key);
       qc.setQueryData<ProjectResource[]>(key, (old) =>
         old ? old.filter((r) => r.id !== resourceId) : old,
       );
-      return { prev, key };
-    },
-    onError: (_err, _vars, ctx) => {
-      if (ctx?.prev !== undefined) {
-        qc.setQueryData(ctx.key, ctx.prev);
-      }
-    },
-    onSuccess: () => {
       const dropCount = (p: Project): Project => ({
         ...p,
         resource_count: Math.max(0, p.resource_count - 1),
@@ -198,6 +197,10 @@ export function useDeleteProjectResource(projectId: string) {
           ? old.map((p) => (p.id === projectId ? dropCount(p) : p))
           : old,
       );
+    },
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: projectKeys.detail(wsId, projectId) });
+      qc.invalidateQueries({ queryKey: projectKeys.list(wsId) });
     },
   });
 }

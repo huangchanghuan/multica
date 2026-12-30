@@ -154,6 +154,10 @@ describe("RuntimeChoiceList", () => {
       "aria-expanded",
       "true",
     );
+    const selectedButton = screen.getByRole("button", { name: "Claude" });
+    expect(selectedButton).toHaveAttribute("aria-pressed", "true");
+    expect(selectedButton.className).toContain("bg-brand/5");
+    expect(selectedButton.className).not.toContain("inset_2px_0_0");
     expect(screen.getByText(/Tasks run on Bohan's machine/)).toBeInTheDocument();
   });
 
@@ -167,6 +171,17 @@ describe("RuntimeChoiceList", () => {
     mount({ canManage: false });
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
     expect(screen.getByText("Ask an admin to connect")).toBeInTheDocument();
+  });
+
+  it("keeps Qoder discoverable but unselectable without server encryption setup", () => {
+    const qoder = { ...unconnectedQoder, available: false };
+    const props = mount({ qoder, qoderState: qoderChoiceState(qoder, false) });
+    expect(screen.getByText("Qoder Cloud Agents")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(props.onConnectQoder).toHaveBeenCalledOnce();
+    expect(props.onSelectQoder).not.toHaveBeenCalled();
+    expect(qoderChoiceState({ ...qoder, configured: true, enabled: true, status: "online" }, true))
+      .toBe("not_configured");
   });
 
   it("says so when nothing matches the search", () => {

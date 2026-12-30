@@ -42,6 +42,7 @@ const (
 	claimOutcomeClaimed                = "claimed"
 	claimOutcomeNoTasks                = "no_tasks"
 	claimOutcomeNoCapacity             = "no_capacity"
+	claimOutcomeRuntimeNoCapacity      = "runtime_no_capacity"
 	claimOutcomeNoRuntime              = "no_runtime"
 	claimOutcomeRuntimeMismatch        = "runtime_mismatch"
 	claimOutcomeErrorGetAgent          = "error_get_agent"
@@ -72,16 +73,17 @@ const (
 // this attempt (cause unknown — fence or lost race), the latter says the
 // candidate query itself saw nothing claimable.
 const (
-	claimReasonClaimed              = "claimed"
-	claimReasonNoVisibleCandidates  = "no_visible_candidates"
-	claimReasonCandidatesUnclaimed  = "candidates_unclaimed"
-	claimReasonUnknownCandidates    = "unknown_candidates"
-	claimReasonAgentConcurrencyCap  = "agent_concurrency_cap"
-	claimReasonAgentUnbound         = "agent_unbound"
-	claimReasonAgentRebound         = "agent_rebound"
-	claimReasonEmptyCache           = "empty_cache"
-	claimReasonStaleDispatchRecover = "stale_dispatch_recovered"
-	claimReasonError                = "error"
+	claimReasonClaimed               = "claimed"
+	claimReasonNoVisibleCandidates   = "no_visible_candidates"
+	claimReasonCandidatesUnclaimed   = "candidates_unclaimed"
+	claimReasonUnknownCandidates     = "unknown_candidates"
+	claimReasonAgentConcurrencyCap   = "agent_concurrency_cap"
+	claimReasonRuntimeConcurrencyCap = "runtime_concurrency_cap"
+	claimReasonAgentUnbound          = "agent_unbound"
+	claimReasonAgentRebound          = "agent_rebound"
+	claimReasonEmptyCache            = "empty_cache"
+	claimReasonStaleDispatchRecover  = "stale_dispatch_recovered"
+	claimReasonError                 = "error"
 )
 
 // Claim poll paths, as seen by the counter's claim_path label. Distinct from
@@ -94,18 +96,17 @@ const (
 	claimPathBatch   = "batch"   // ClaimTasksForRuntimes (machine-level batch)
 )
 
-// claimScope is informational context the caller already holds. candidates is
-// how many rows in the caller's candidate list belong to the agent being
-// claimed; the agent path has no list, so it reports zero and its no_tasks
-// outcome maps to unknown_candidates rather than a definitive
-// no_visible_candidates.
+// claimScope is informational context the caller already holds. hasCandidate
+// reports that the caller's candidate query saw queued work for the agent being
+// claimed; the agent path runs no such query, so its no_tasks outcome maps to
+// unknown_candidates rather than a definitive no_visible_candidates.
 type claimScope struct {
-	claimPath  string
-	candidates int
+	claimPath    string
+	hasCandidate bool
 }
 
-// claimDecisionDetail carries the capacity numbers behind a no_capacity
-// decision. Left zero for every other outcome.
+// claimDecisionDetail carries the capacity numbers behind a no_capacity or
+// runtime_no_capacity decision. Left zero for every other outcome.
 type claimDecisionDetail struct {
 	running       int64
 	maxConcurrent int64
@@ -117,7 +118,7 @@ type claimDecisionDetail struct {
 func claimReasonFor(outcome string, scope claimScope) string {
 	switch outcome {
 	case claimOutcomeNoTasks:
-		if scope.candidates > 0 {
+		if scope.hasCandidate {
 			return claimReasonCandidatesUnclaimed
 		}
 		if scope.claimPath == claimPathAgent {
@@ -126,6 +127,8 @@ func claimReasonFor(outcome string, scope claimScope) string {
 		return claimReasonNoVisibleCandidates
 	case claimOutcomeNoCapacity:
 		return claimReasonAgentConcurrencyCap
+	case claimOutcomeRuntimeNoCapacity:
+		return claimReasonRuntimeConcurrencyCap
 	case claimOutcomeRuntimeMismatch:
 		return claimReasonAgentRebound
 	case claimOutcomeNoRuntime:
@@ -178,9 +181,9 @@ func (s *TaskService) recordClaimDecision(agentID, runtimeID pgtype.UUID, outcom
 		"claim_path", scope.claimPath,
 		"agent_id", util.UUIDToString(agentID),
 		"runtime_id", util.UUIDToString(runtimeID),
-		"candidates", scope.candidates,
+		"has_candidate", scope.hasCandidate,
 	}
-	if outcome == claimOutcomeNoCapacity {
+	if outcome == claimOutcomeNoCapacity || outcome == claimOutcomeRuntimeNoCapacity {
 		attrs = append(attrs, "running", detail.running, "max", detail.maxConcurrent)
 	}
 	slog.Debug("task claim decision", attrs...)

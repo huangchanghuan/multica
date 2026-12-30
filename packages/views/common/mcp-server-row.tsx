@@ -1,6 +1,7 @@
 "use client";
 
 import { useId, type ReactNode } from "react";
+import { isImeComposing } from "@multica/core/utils";
 import {
   Check,
   Globe2,
@@ -11,7 +12,7 @@ import {
   SquareTerminal,
   Trash2,
   X,
-} from "lucide-react";
+} from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import { IconButton } from "@multica/ui/components/common/icon-button";
 import { Input } from "@multica/ui/components/ui/input";
@@ -62,7 +63,7 @@ export function McpTransportIcon({ transport }: { transport: string }) {
             tabIndex={0}
             role="img"
             aria-label={transportLabel}
-            className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-surface-border bg-muted/40 text-muted-foreground outline-none transition-colors hover:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-surface-border bg-muted/40 text-muted-foreground outline-none transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <TransportIcon className="size-4" aria-hidden="true" />
           </span>
@@ -166,6 +167,7 @@ export function McpServerRow({
                   value={rename.draft}
                   onChange={(event) => rename.onChange(event.target.value)}
                   onKeyDown={(event) => {
+                    if (isImeComposing(event)) return;
                     if (event.key === "Escape") {
                       event.preventDefault();
                       rename.onCancel();
