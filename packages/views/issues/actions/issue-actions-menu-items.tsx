@@ -19,7 +19,6 @@ import {
   Link2,
   LocateFixed,
   Monitor,
-  MonitorDown,
   Network,
   Pencil,
   Plus,
@@ -38,7 +37,6 @@ import { quickActionListOptions } from "@multica/core/quick-actions";
 import { resolveWorkdirCopyTarget } from "@multica/core/issues";
 import { fetchEditorOptions, openInEditor } from "../components/editor-open-section";
 import { todayDateOnly, addDaysDateOnly, nextWeekDateOnly, formatDateOnly } from "@multica/core/issues/date";
-import { api } from "@multica/core/api";
 import { agentTaskSnapshotOptions } from "@multica/core/agents";
 
 import {
@@ -481,7 +479,7 @@ export function IssueActionsMenuItems({
       </P.Item>
       {workdirCopyTarget?.source === "task_workdir" && (
         <P.Item onClick={handleOpenInEditor}>
-          <MonitorDown className="h-3.5 w-3.5" />
+          <Monitor className="h-3.5 w-3.5" />
           {t(($) => $.editor_open.menu_open_workdir)}
         </P.Item>
       )}

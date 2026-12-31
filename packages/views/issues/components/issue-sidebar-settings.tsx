@@ -60,6 +60,7 @@ export function useIssueSidebarSectionLabels(): Record<IssueSidebarSection, stri
     deliverables: t(($) => $.deliverables.section_title),
     apps: t(($) => $.app_calls.section_title),
     execution_log: t(($) => $.execution_log.section),
+    editor_open: t(($) => $.editor_open.section_title),
     metadata: t(($) => $.detail.section_metadata),
   };
 }

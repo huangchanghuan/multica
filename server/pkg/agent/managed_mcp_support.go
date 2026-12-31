@@ -22,6 +22,8 @@ var managedMcpSupport = map[string]bool{
 	"kimi":        true,
 	"kiro":        true,
 	"mcode":       true,
+	"mobilecoder": true, // OpenCode-lineage fork; reads agent.mcp_config and forwards via MOBILE_CODER_CONFIG_CONTENT
+	"omo":         false, // pi-family fork; does not accept pi-style MCP extension injection (fails fast, M4)
 	"omp":         true,
 	"openclaw":    true,
 	"opencode":    true, // except OpenCode 2.x on `opencode run`, see LoadsManagedMcp

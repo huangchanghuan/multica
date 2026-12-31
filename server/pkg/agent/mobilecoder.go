@@ -360,10 +360,11 @@ func (b *mobilecoderBackend) Execute(ctx context.Context, prompt string, opts Ex
 		startTime := time.Now()
 		scanResult := b.processEvents(stdout, msgCh)
 
-		// Wait for process exit, then release the cancellation handler.
-		exitErr := cmd.Wait()
+		// Wait for the leader to exit, stop whatever it left behind (the
+		// run-scope contract every backend follows, GH #8153), then release
+		// the cancellation handler.
+		exitErr := waitOwnedProcessTree(cmd)
 		close(procDone)
-		releaseProcessGroup(cmd)
 		duration := time.Since(startTime)
 
 		// Wait closes the process pipes, so a prompt write still blocked when

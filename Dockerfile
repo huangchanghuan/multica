@@ -1,5 +1,5 @@
 # --- Build stage ---
-FROM golang:1.27.4-alpine AS builder
+FROM golang:1.27.3-alpine AS builder
 
 # Package sources. Override them to build behind a mirror.
 ARG ALPINE_MIRROR=https://dl-cdn.alpinelinux.org/alpine
@@ -30,8 +30,7 @@ COPY server/ ./server/
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG DATE=unknown
-RUN --mount=type=cache,target=/root/.cache/go-build \
-    cd server && CGO_ENABLED=0 go build \
+RUN cd server && CGO_ENABLED=0 go build \
       -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o bin/ \
       ./cmd/server ./cmd/multica ./cmd/migrate ./cmd/maintenance \
@@ -39,7 +38,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
       ./cmd/agent_secrets ./cmd/rekey_secrets ./cmd/reset_two_factor
 
 # --- Runtime stage ---
-FROM alpine:3.24
+FROM alpine:latest
 
 ARG ALPINE_MIRROR=https://dl-cdn.alpinelinux.org/alpine
 RUN sed -i "s|https://dl-cdn.alpinelinux.org/alpine|${ALPINE_MIRROR}|" /etc/apk/repositories && \

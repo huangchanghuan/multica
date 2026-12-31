@@ -137,7 +137,7 @@ import {
   usePendingCommentsStore,
 } from "@multica/core/issues/stores/pending-comments-store";
 import { compareTimelineTimestamps } from "@multica/core/issues/timeline-sort";
-import { EMPTY_COMMENT_RUNS, buildCommentRunView, orderTimelineWithRuns, orderVisibleThreadRows, type CommentRun } from "./comment-runs";
+import { EMPTY_COMMENT_RUNS, orderVisibleThreadRows, type CommentRun } from "./comment-runs";
 import { TopLevelHandoffCollapseBar, TopLevelHandoffFoldBar } from "./handoff-fold-bar";
 import { ActivityStreamItem, ProcessActivityBlock } from "./process-activity-block";
 import {

@@ -583,7 +583,7 @@ func TestMobileCoderMcpConfigLoadsJSONCAndAgentWins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	merged, err := mergeRuntimeAndAgentMcpConfig("mobilecoder", json.RawMessage(`{"mcp":{"shared":{"command":"agent-shared"},"agent-only":{"command":"agent-cmd"}}}`))
+	merged, err := mergeRuntimeAndAgentMcpConfig("mobilecoder", "", json.RawMessage(`{"mcp":{"shared":{"command":"agent-shared"},"agent-only":{"command":"agent-cmd"}}}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestMobileCoderMcpConfigLoadsJSONCAndAgentWins(t *testing.T) {
 		t.Fatalf("shared command = %#v, want agent-shared", got)
 	}
 
-	servers, supported, err := listRuntimeLocalMcpServers("mobilecoder")
+	servers, supported, err := listRuntimeLocalMcpServers("mobilecoder", "")
 	if err != nil {
 		t.Fatal(err)
 	}
